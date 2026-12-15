@@ -23,6 +23,336 @@ retroactive.
 
 ## [Unreleased]
 
+- **Dynamic wave routing can run on OpenMP or CUDA.** Set `DW_BACKEND OMP` or `CUDA` to run the Picard loop and Courant search on a compatible Kokkos plugin. Supported models use explicit junctions, FREE, NORMAL or FIXED outfalls and single-barrel CIRCULAR or RECT_CLOSED conduits with legacy geometry and EXTRAN or SLOT surcharge. The solver keeps internal arrays on the device between steps and downloads public routing state each step. Rebuild plugins for ABI 23.
+- **`DW_BACKEND` defaults to `AUTO`, which uses the CPU.** The input file, options API and GeoPackage accept `CPU`, `AUTO`, `OMP`, `CUDA`, `HIP` and `SYCL`. The environment variable `OPENSWMM_DW_BACKEND` overrides the model. WARNING 112 explains CPU fallback, including requests for the reserved HIP and SYCL backends.
+
+- **WebGPU momentum physics (Coriolis, eddy viscosity, wall drag) sends half as many submissions
+  per step.** The host decides each physics step from a read-back of the control block, and every
+  piece of work was its own submission; half carried no decision (the momentum save and restore,
+  the drag and rotation halves, the mixing sub-steps' closing accepts, the hydrodynamic step).
+  These now go with the next submission whose read-back the host uses, in the same order, so
+  results do not change: they are identical on 27 browser decks. With all three terms, run time
+  falls 28 % at 20k cells and 19 % at 80k cells. (#299)
+
+- **The WebGPU 2D marcher records only the cycles an advance needs, and an advance's totals no
+  longer depend on how many rounds it takes.** A round recorded one or two macro cycles past the
+  landing, and its finish always carried the rebuild chain, although about one finish in four
+  rebuilds. The batch is now the whole cycles left plus the one that lands, and the finish records
+  the chain only when the host predicts a rebuild; a rebuild due anyway moves the finish to the
+  next round, on the same state. So that an advance split over more rounds gives the same answer,
+  infiltration and evaporation are summed as integers over the advance and applied once, and the
+  transport rows fold their ledgers once per advance. Results change only where an advance took
+  several rounds: on 22 browser decks, one transport deck's rainfall ledgers move by 2e-12
+  relative, and everything else is identical, also with every advance split into one cycle per
+  round. Run time falls up to 10 % and GPU time up to 15 % (80k cells, LTS 4). (#296)
+
+- **The WebGPU 2D marcher reads back only the cells its applied sources touched in a round.** Each
+  round read back every cell's infiltration, evaporation and coupling ledgers (24 bytes a cell) and
+  folded them over the whole mesh, although a round usually touches a few cells. A new kernel now
+  lists the touched cells and sums the three totals on the device; the host reads the list, with a
+  second read when it outgrows the reserved space, and falls back to the full ledgers when most
+  cells were touched. Results do not change: the final depths, the integer water audit and the mass
+  balance are identical on 22 browser decks. Run time falls 11 % at 80k cells and 17 % at 320k
+  cells, with half the bytes read back. (#263)
+
+- **A storage unit keeps its footprint polygon from `[POLYGONS]`, as the EPA SWMM 5.2.4 GUI saves
+  it.** A `[POLYGONS]` row whose name is not a subcatchment's but a storage node's now gives that
+  storage's footprint (a subcatchment of the same name still takes the row first), and the writer
+  puts the storage rows after the subcatchment rows under their own `;;Storage Node` header, as
+  EPA's GUI does. Before, those rows were dropped on read, so saving a model drawn in the 5.2.4 GUI
+  lost them. The C API adds `swmm_spatial_set_storage_polygon`,
+  `swmm_spatial_get_storage_polygon_count` and `swmm_spatial_get_storage_polygon` (Python
+  `Spatial.storage_polygon` and `set_storage_polygon`). A node delete and its undo keep footprints
+  with their nodes. The GeoPackage container stores footprints of three or more vertices in a new
+  `storage_polygons` MULTIPOLYGON layer; the HDF5 container carries them in its model text. Display
+  geometry only: no computation reads it, so results do not change. (#262)
+
+- **The WebGPU 2D marcher records its active-set and tier rebuild only on the macro cycles that
+  can rebuild.** Every cycle carried the 9 to 23 rebuild kernels, which return at once between
+  rebuilds (a rebuild falls due one cycle in four, or after a `FRONT_REBUILD` breach). The host now
+  predicts the rebuild cycles from the control block it reads back each round and records the chain
+  only on those; the other cycles keep the CFL refresh. A breach due on a cycle without the chain
+  pauses the march until the next one, so the rebuild runs at the same point on the same state and
+  results do not change: steps, the integer water audit and the final depths are identical on 14
+  browser decks. GPU time per cycle falls 14–33 % at first order (LTS 1 and 4, 80k and 320k cells)
+  and about 9 % at second order. (#261)
+
+- **A conduit's cross-section can be an exact boundary of straight segments and circular arcs
+  (`POLYGON`), and `[OPTIONS] XSECT_GEOMETRY EXACT` routes circular pipes through a true circle.**
+  An `[XSECTIONS]` row of shape `POLYGON` names a `[CURVES]` curve of the new type `XPOLYGON`, whose
+  rows give one vertex each as `X Y` or `X Y Bulge` (the DXF bulge, the tangent of a quarter of the
+  arc's sweep); Geom1 scales the boundary and Geom2 marks it open or closed. Area, perimeter, top
+  width and first moment of area come from the boundary in closed form and are compiled at load into
+  a piecewise Chebyshev section that routing evaluates in place of a table. An open boundary is
+  routed as an open channel, a closed one as a closed conduit with a crown. Under `XSECT_GEOMETRY
+  EXACT` (default `LEGACY`), CIRCULAR and FORCE_MAIN conduits are compiled the same way as a true
+  circle instead of read from EPA's 51-point circular tables, whose lowest panel is off by several
+  hundred percent in area; their full area, hydraulic radius and section factor come from that
+  circle, so a force main's full flow uses the Manning section factor. The other tabulated shapes
+  stay on their tables under `EXACT`: rebuilt from EPA's 21- to 26-point width tables they come out
+  2-8 % smaller in area than their catalog sizes. `EXACT` is experimental and changes the results of
+  circular conduits. `LEGACY` results are unchanged, and so is a `LEGACY` report: the report names
+  the geometry path only under `EXACT` or when a `POLYGON` section is present.
+
+  The two inverses the solvers ask for most are compiled with each section. Area from section factor
+  is within 1e-9 of full area away from the section factor's peak, where the Newton search it
+  replaces stopped at 1e-4. Critical depth from flow is within 1e-8 of full depth up to just below
+  the crown, where the legacy 25-step enumeration is off by up to 8.6e-3 ft on a 4-ft circle. On the
+  Bellinge model (dynamic wave, 48 h, Apple Silicon) `EXACT` took 29.6 s and `LEGACY` 29.8 s: an
+  `EXACT` iteration costs 1.17 times a `LEGACY` one, and this model needed fewer iterations a step.
+  FV runs as fast in either mode. Each distinct section compiles once at load, in about 1 ms, in
+  parallel on half of the cores at the default `THREADS 1`, and is stored as a 216-byte header plus
+  its coefficients.
+
+  Each error names the curve or link at fault. ERROR 171 reports an `XPOLYGON` curve that cannot be
+  built, with the reason (for a self-intersecting boundary, the two elements that cross), or a row
+  that is not `X Y` or `X Y Bulge`. ERROR 119 reports a `POLYGON` row whose curve is missing,
+  unknown, of another type or too short, and ERROR 205 an unknown `XSECT_GEOMETRY` value. A circle
+  that cannot be compiled under `EXACT` keeps its tables, with WARNING 111.
+
+  A model with `POLYGON` sections saves and reopens, bulges included, through `swmm_model_write`,
+  the GeoPackage container and the HDF5 container. `swmm_link_set_section_boundary` and
+  `swmm_link_get_section_boundary` set and read a conduit's vertices, bulges and open flag;
+  `swmm_xsect_create_polygon` builds a section without a model; `swmm_xsect_validate_boundary` and
+  `swmm_xsect_boundary_error_name` say why a boundary is refused and which element is at fault; the
+  curve vertex calls carry `XPOLYGON` bulges. `swmm_link_set_polygon` and `swmm_link_get_polygon`
+  remain for a closed boundary without arcs. `XSECT_GEOMETRY` is read and set through
+  `swmm_options_get` / `swmm_options_set` until the run is initialized (a change on an opened model
+  rebuilds its circles), and a saved model keeps `XSECT_GEOMETRY EXACT`. During a run a section can
+  change only under FV routing (sediment, a liner, corrosion): the water in the conduit is
+  reconciled by `CONSERVE_DEPTH` or `CONSERVE_VOLUME` and the displaced volume is returned. The new boundary is
+  validated and compiled before anything is installed, so a refused call changes nothing, and
+  repeated changes reuse the link's section slot. Hot start files do not carry a run-time change (a
+  save at the end of the run warns); re-apply it after loading. A hydraulic checkpoint includes each
+  compiled boundary in its model fingerprint, so restoring it into a model whose boundaries differ
+  is refused. Python: `link.xsect.boundary()` / `set_boundary()`, `link.xsect.polygon()` /
+  `set_polygon()`, `Curve.vertices` / `add_vertex()` / `set_vertices()`,
+  `XSectionGeometry.from_boundary()`, `validate_boundary()`, `boundary_error_name()`, and the types
+  `GeomChangePolicy`, `BoundaryCode`, `SectionBoundary`, `BoundaryCheck` and `GeometryError`.
+
+  Input format: the engine manual's `[XSECTIONS]`, `[CURVES]` and `[OPTIONS]` sections. Design and
+  measurements: `docs/dev/cheb_section.md`. Tests: `test_cheb_section`,
+  `test_engine_cheb_section_property`, `test_engine_exact_geometry_run`,
+  `test_engine_polygon_roundtrip`, `test_engine_polygon_link_api`,
+  `test_engine_polygon_diagnostics`, `test_engine_polygon_checkpoint`. Contributed by
+  @corinne-wf-home and @wiesnerfriedman (#157).
+
+- **A register of known defects in the legacy SWMM 5.2.4 solver.** `docs/dev/legacy_defects.md`
+  (Doxygen page `legacy_defects`, linked from the manuals index) lists defects OpenSWMM inherits
+  from EPA SWMM 5.2.4 and keeps under the `LEGACY` bit-parity contract. Each entry records what is
+  wrong, what was measured, which code paths reach it and how to avoid it. The four entries: the
+  tabulated shapes' area and width tables describe different pipes (`GOTHIC` worst, 439 %); the
+  tables are badly wrong at shallow depths (470 % below `y/D = 0.10` on CIRCULAR); the conveyance
+  inverse (`generic_getAofS`) is discontinuous and non-monotone near full; and critical depth is
+  solved only to `O(y_full/25)`. Nothing in `src/legacy/` or on any `LEGACY` code path changed.
+  Contributed by @corinne-wf-home and @wiesnerfriedman (#157).
+
+- **Travel times and storage residence times no longer grow with the length of the run.** The
+  flow tracer (`swmm_trace_prepare`, behind the GUI's Travel Time analysis) averaged each link's
+  speed over the whole reporting span, so still periods after an event lowered the mean speed and
+  lengthened every travel time: in the unit test's 30 m conduit, 10 s became 34 s when the run went
+  on 36 still hours longer. The link speed is now weighted by flow, the integral of |Q| |v| dt over
+  the integral of |Q| dt, so it is the speed of the water that passes, and the same conduit takes
+  7.5 s however long the run. Storage residence, mean volume over mean outflow, grew the same way
+  while a pond held its volume through still periods (12.5 s, then 44.8 s in the test); it is now
+  the flow-weighted mean volume over the flow-weighted mean outflow, the integral of Q V dt over the
+  integral of Q^2 dt, which equals V/Q in steady flow (9.5 s in both runs). Averages passed back
+  through `swmm_trace_set_averages` keep a storage node's scanned residence. Flow shares were never
+  affected. The trace algorithm version is now 3, so caches written by version 2 are rebuilt.
+  Tests: `test_flowtrace` (`TravelTimeDoesNotGrowWithAStillTail`,
+  `StorageResidenceDoesNotGrowWithAStillTail`, `SetAveragesKeepsAScannedStorageResidence`).
+
+- **`NODE_CONTINUITY SEMI_IMPLICIT`: the orifice laws stay continuous for openings under 0.1 ft
+  (issue #248, Part 1.2; 6.0 only).** The semi-implicit full-orifice law ramped linearly to zero
+  below a 0.05 ft head difference. A bottom orifice whose critical head is below 0.05 ft (a 0.1 ft
+  circular opening: 0.039 ft) left its weir regime at the critical head and landed on the ramp, a
+  step down of 11 % that gave the law two steady depths for one inflow; a side orifice narrower
+  than 0.1 ft switched from the midpoint head to the tailwater head with the ramp on one side only,
+  a step of 4 % of the flow as the tailwater crossed the midpoint. The ramp now spans at most half a
+  side orifice's opening and a bottom orifice does not ramp (its weir regime already reaches zero
+  with a bounded slope). Openings of 0.1 ft and more, and `EXPLICIT` runs, are unchanged. Test:
+  `test_engine_si_structure_laws` (`TinyBottomOrificeLawIsContinuousAtItsCriticalHead`,
+  `TinySideOrificeFlowIsContinuousAsTailwaterPassesTheMidpoint`).
+
+- **A conduit that starts above its crown under `SURCHARGE_METHOD SLOT` opens the continuity ledger
+  with its slot water (issues #249, #250).** Both solvers (5.3.0 legacy and 6.0) booked the initial
+  volume of such a conduit with its area capped at the full-pipe area, while the dynamic wave routing
+  stored the Preissmann slot area above the crown from the first step on. The ledger reported that
+  slot water as created during the run: -7.76 % on a three-pipe network at rest with its junctions a
+  pipe diameter above the crowns, -1.93 % with inflow (EPA 5.2.4 carries the same gap at -0.32 %,
+  six times smaller, from its product-form slot area). Physical-chamber junctions
+  (`[JUNCTIONS]` with a storage area) were charged for the same water in their first routing step and
+  stopped with `Physical junction J1: continuity residual` (ERROR 107) at any fixed step of a few
+  seconds. The initial volume now includes the slot area at the mean of the end depths the nodes give
+  the conduit; 6.0 seeds `DYNAMIC_SLOT` the same way through its accumulated slot area. `EXTRAN`
+  and conduits that start below their crown are unchanged. Test:
+  `test_engine_slot_variable_step_surcharged` (`SurchargedStartOpensTheLedgerWithItsSlotVolume`,
+  `PhysicalChambersHoldASurchargedStartAtSmallSteps`).
+
+- **GeoPackage and HDF5 model files carry the files the model reads, and saving to GeoPackage no
+  longer loses or breaks data.** A `.gpkg` or `.h5` saved through the model writer stores a copy of
+  each input file: `[FILES]` USE files, `[RESTART]` source, temperature and snow met files, rain gage and
+  time series files, and `[INITIAL_QUALITY]`/`[GW_INITIAL_QUALITY]` files. On open the copies are
+  restored to `<file>.resources/inputs/`, so a moved container still runs. Output files stay as names
+  relative to the container. An input file that does not exist yet is kept by name, and the save warns
+  with the object and the file. A file that exists but cannot be read fails the save, and a failed save
+  to a new path leaves no file behind.
+  - Rain gages that share one rain file each keep their own station. Before, the save failed on
+    `raingage_data`'s primary key, as it did for the Bellinge example.
+  - Station, rain units, format, column, start date and scale factor are kept.
+  - A repeated LID unit, and undefined gage and time series names, are kept.
+  - `[ADJUSTMENTS]` and monthly values keep full precision.
+  - SI pump startup and shutoff depths no longer grow 3.28x per round trip. Files saved by the older
+    writer are corrected on open.
+  - 2D results and LID report file names are rebased to the `.gpkg`'s folder.
+  - The `.inp` writer now also rebases `[INITIAL_QUALITY]` and `[GW_INITIAL_QUALITY]` `FILE` paths.
+  - A model opened from a `.gpkg` runs exactly as its `.inp`. SI cross-section sizes now convert
+    to feet as the `.inp` reader converts them. Before, sizes such as 0.9 m differed in the last
+    bit, and over two hours the Bellinge example's node depths drifted by up to 6.6 m.
+  - A model opened from a `.gpkg` reports its `CRS` option again (`swmm_options_get`); it came
+    back empty, though `swmm_get_crs` still found it.
+  - A model opened from a container and written as `.inp` copies the container's input files beside
+    the `.inp` under their own names, and the `.inp` names the copies. Before, it named the files in
+    `<file>.resources/inputs/`, so it broke once the container moved. A different file that already
+    has the name is kept, and the copy is written as `<stem>_<name>` with a warning; an identical file
+    is reused. `swmm_model_write_staged` offers each copy to its mapper as kind 3; a mapper that
+    refuses it keeps the reference to the container's copy.
+  - Gate: `test_engine_model_container_roundtrip`.
+- **Subcatchment runoff and washoff delivered straight to 2D mesh cells (`[2D_SUBCATCHMENT_CELL_MAP]`),
+  coupling corrections, and a faster `FULL_SWE` marcher on many cores.** The new
+  `[2D_SUBCATCHMENT_CELL_MAP]` section maps a subcatchment (outlet `*`) to the mesh cells around its
+  roof hole, by edge-length shares or explicit `Subcatch Cell Fraction` rows; its runoff is booked as
+  1D -> 2D inflow and its pollutant washoff rides the cells' species source, with no outfall, junction
+  or conduit per roof. A mapped subcatchment with LID units, reaction-species washoff, `WATER_AGE`,
+  `HEAT_TRANSPORT` or a live checkpoint is refused at open by name; unmapped models are unchanged
+  (bit-identical on the 2D gates at `THREADS` 1, 8 and 0). On 20k and 200k roofs the mapped deck takes
+  0.90x the wall of the outfall path at 1 thread and 0.71-0.82x at 8 and automatic threads, with
+  1.90 GB peak instead of 2.84 GB at 200k. Coupling: outfall and junction spills give the mesh
+  pollutants at the concentration the 1D books, a coupling point's drain queues every row whatever its
+  count, FV coupling outflow species follow what the FV transport books, and a coupled storage node
+  crosses its rim over its shaft and then its pond. `FULL_SWE` marcher: the per-firing range check runs
+  on the OpenMP team past the compaction gate and once per LTS substep instead of per face firing
+  (1.2M cells at 8 threads: 129.3 -> 113.8 s), and `THREADS 0` uses every performance core on Apple
+  Silicon. Documented in the engine input reference and the coupled 1D/2D chapter. (#247)
+- **Variable-step pressure-stiffness limiter for surcharged `EXPLICIT` dynamic-wave runs and `SEMI_IMPLICIT` `TPA` convergence fix.**
+  Under `VARIABLE_STEP > 0` with `NODE_CONTINUITY EXPLICIT` and `SURCHARGE_METHOD SLOT`, `DYNAMIC_SLOT`, or `TPA`, surcharged non-outfall junctions without physical chamber storage (`storageArea == 0`, plus TPA-latched sub-crown nodes) now enforce a fixed Picard-stiffness time-step bound (`mu_target = 10.0`, `budget = 5.0 * area`, decoupled from `VARIABLE_STEP`) using separate `dt`-scaled conduit and `dt`-independent regulator/culvert/submerged-inlet/2D-coupling conductances in both the refactored C++ engine and legacy C (`SLOT`). `EXTRAN`, unsurcharged free-surface `SLOT`, `SEMI_IMPLICIT`, and physical-chamber junctions (`storageArea > 0`) are skipped. Pressure-limited nodes appear in the status report's *Time-Step Critical Elements* list as `Node <ID> (<pct>%, pressure)` (and contribute to the Node Inflow Summary *Time-Step Critical (%)* column), and their per-node counts are persisted in hydraulic checkpoint version 9 (versions 3–8 still load with the new counter restored as zero). Under `NODE_CONTINUITY SEMI_IMPLICIT` with `SURCHARGE_METHOD TPA`, sealed junctions now fade the trapezoidal balance weight `phi` to instantaneous balance on the same schedule as `EXTRAN`, fixing severe non-convergence on surcharged `TPA` runs. Gates `SlotVariableStepSurcharged.*` and `EngineCheckpoint.RoutingVersions5And6RestoreTheColumnsTheyLack`. (#245)
+- **Results change for submerged side orifices crossing their crown and for flap-gated orifices in the
+  weir regime or crossing the weir-to-orifice transition (both refactored and legacy engines).** When
+  tailwater stands between a side orifice's crest and crown (`hcrest < h2 < hcrown`), the weir-regime
+  Villemonte curve below the crown did not meet the full-orifice curve above it, producing an instantaneous
+  −18.9% drop at `r = 0.97` (observed as a −15.8% step in the USEPA SWMM #248 benchmark deck; tending to
+  −100% as `r → 1`) and a +18.3% upward jump at moderate submergence (`r = 0.50`). Both engines now share
+  one weir-regime helper and one full-orifice helper and linearly fade the crown mismatch to zero over
+  `0.25 · ω · Y_full` above `hcrown`, updating `dQ/dH` analytically across the band (and using
+  `max(|∂Q/∂H1|, |∂Q/∂H2|)` under `NODE_CONTINUITY SEMI_IMPLICIT`). In addition, the Armco flap-gate head
+  loss is now computed from regime-independent quantities (pre-loss flow and its equivalent orifice head
+  `H_eq = (q_loss / cOrif)^2`), subtracted from the upstream head, and the weir/orifice regime selected from
+  the reduced head. This makes the Armco exponent regime-independent (`exp(-1.15 · Cd · sqrt(2g))`), turning
+  the loss into a constant-K form `ΔH = (4/g) · exp(-1.15 · Cd · sqrt(2g)) · U^2` and eliminating the
+  free-outflow flap-gate jump at a side orifice's crown (+3.3% at `Cd = 0.65`, +5.8% at `Cd = 0.4`) and at
+  a bottom orifice's `hCrit` (+0.85% at `Cd = 0.65`, +3.3% at `Cd = 0.4`). Because SWMM 5 used
+  `U / sqrt(h1 - hcrest)` in the weir regime, this reduces the Armco head loss by one to two orders of
+  magnitude across the entire weir regime (about 7× just below the crown to over 100× at shallow heads,
+  `Cd = 0.65`), increasing flap-gated weir-regime flows by up to ~8% (side, `D = 2 ft`, `Cd = 0.65`:
+  +5.7% / +7.9% / +5.9% / +3.6% at `h1` = 0.5 / 1.0 / 1.5 / 1.9 ft, tending to zero as head above the crest
+  tends to zero; side `Cd = 0.4` up to +6.7%, `Cd = 0.8` up to +7.4%; bottom orifice up to +8.1%) relative
+  to SWMM 5 / prior releases. Non-flap free side orifices, non-flap crown-submerged orifices
+  (`h2 >= hcrown`), non-flap heads above `hcrown + 0.25 · ω · Y_full`, and non-flap bottom orifices are
+  unchanged; flap-gated flows in the unblended full-orifice regime are unchanged once `h1 - hLoss` stays
+  above `hcrown` / `hCrit` and above `hcrown + 0.25 · ω · Y_full` (within `hLoss` above the band top, the
+  reduced head re-enters the blend band, changing flow by ~0.06–0.07% for `D = 2 ft`, `Cd = 0.65`). Gates `SideOrificeCrownTransition.*` and parity corpus deck
+  `tests/parity/corpus/decks/side_orifice_crown_transition.inp`. (#244)
+- **A configure with HDF5 on no longer aborts when the `hdf5` CONFIG package exports neither canonical target.**
+  Finding an `hdf5` CONFIG package that defines neither `hdf5::hdf5-shared` nor `hdf5::hdf5-static` raised
+  `FATAL_ERROR` and stopped the configure, for `OPENSWMM_WITH_HDF5` (default ON) and for `OPENSWMM_BUILD_2D` with
+  `OPENSWMM_2D_HDF5_OUTPUT`, on Homebrew among others, although `FindHDF5` resolves those installs. That case now
+  falls through to the module path, the same route taken when no CONFIG package exists, and the MSVC unit-test
+  library links the same HDF5 as the engine. Installs that export a canonical target link exactly as before.
+- **Sealed-lid outputs.** `swmm_node_get_2d_lid_state()` and `swmm_node_get_2d_lid_states_bulk()` (Python
+  `Surface2D.get_node_lid_state()` / `get_node_lid_states()`) give each node's lid state during a run: 0 no sealed lid,
+  1 sealed, 2 blown out, with the time blown out and the time left before the lid is capped. The status report
+  adds a **Coupled Node Blowout Summary** (SurDepth, blowouts, first blowout, hours blown out, state at the end) and
+  the 2D results file a `coupling_node_lid_state` int8 `[time, node]` series with a `node_names` attribute, both only
+  for a model with sealed lids; mesh-output checkpoints carry the series.
+- **Results change for 2D-coupled MANHOLE, GRATE and CURB nodes with `SurDepth > 0`: the lid is sealed until it
+  blows out.** `SurDepth` used to be ignored on a coupled node (with a warning); the node now starts with a sealed lid:
+  it neither ponds nor exchanges with the mesh and surcharges like a sealed junction. When its head reaches rim +
+  `SurDepth` the lid blows out: the head drops to the rim and the node ponds on its footprint and exchanges at the rim
+  for the node's `[2D_NODE_COUPLING]` `BLOWOUT_DURATION` (default `[2D_OPTIONS] COUPLING_BLOWOUT_DURATION`, 24 h;
+  `0` keeps the lid open). At expiry the lid is capped at once: the node stops ponding and exchanging, keeps its depth
+  as pressure head, and the pond above its rim moves onto the node's coupling cells (booked as 1D coupling outflow and
+  2D coupling inflow, with the node's concentrations); a head that reaches rim + `SurDepth` again blows it again. Nodes
+  with `SurDepth = 0` are unchanged, and so are OPEN structures (the storage-node default): they have no lid, so their
+  `SurDepth` is still ignored with a warning. The CPU and Kokkos marchers model sealed lids; the Metal window
+  offloads such models to Kokkos, WebGPU runs them on the CPU marcher, and in split execution the network process
+  advances the lids and sends their states with every phase, in process or as JSON split packets (geometry:
+  `sealed_lid_nodes`, `blowout_duration_s`, `lid_state`; requests: `lid_state`, `lid_release_ft3`). Router checkpoints carry the lid state (version bit 32);
+  live and material-pair checkpoints refuse sealed-lid models.
+
+- **Results change for `FLOW_ROUTING FV` models with `FV_ORDER 2`: a cell without a three-cell stencil is first order.**
+  Ordinary junctions end a cell chain, so a conduit's end cells have no neighbor on one side; such a cell, like a cell
+  beside a dry one, had its slopes zeroed but stayed on the second-order face path with the centered bed source, a scheme
+  of neither order. At one cell per conduit every cell was one: on the SWASHES transcritical bump `FV_ORDER 2` read l1
+  17.8 % against 5.2 % at order 1 with `FV_LIMITER` changing nothing, and the Thacker planar bowl diverged on its dry
+  bank at -1400 ft/s within a second. Those cells now take the first-order faces and no bed source. At one cell per
+  conduit order 2 is order 1 bit for bit; at four cells it is more accurate than order 1 (bump 1.04 % vs 1.21 %,
+  Thacker 4.32 % vs 4.87 %) and the bowl runs to its end. Gates `FvAnalytic.SecondOrderWithoutAStencilIsFirstOrder`,
+  `FvEngine.Order2ThackerBowlRunsToTheEnd`, `FvEngine.Order2WithOneCellPerConduitMatchesOrder1`. (#229)
+- **Results change for DYNWAVE models whose chain of virtual junctions ends at a FIXED, TIDAL or TIMESERIES outfall:
+  the chain starts on the pool its real nodes define.** A virtual junction has no initial depth of its own and is
+  seeded on the surface interpolated between the nearest real nodes, but that seeding ran at parse time, before an
+  outfall's stage exists, so it read the outfall as a dry node at its invert. The SWASHES bend chain between a 0.4 m
+  junction and a 0.4 m stage therefore started as a wedge tapering to dry at the outfall, and under `INERTIAL_DAMPING
+  NONE` the stage landing on that dry end flooded the first junction at 718 CMS on a 2.5 CMS inflow (continuity -49 %;
+  the same chain with real junctions started wet reads 0.000 %). The seeding now runs again at initialization, after the
+  outfall stages are set. Chains between junctions, and FV models, are unchanged. Gate
+  `VirtualJunction.InitialStateSeededToAnOutfallStage`. (#227)
+- **On Apple silicon, `[2D_OPTIONS] BACKEND AUTO` runs a model on the Metal surface window where the window is
+  faster than the OpenMP plugin.** That is a model with `MOMENTUM_EQUATION FULL_SWE`, `RECONSTRUCTION_ORDER 1`,
+  `LTS_TIERS 1` and water only, on a mesh of at least 10,000 cells (`OPENSWMM_2D_MIN_PARALLEL_CELLS_DEVICE`), in a
+  build with the Metal worker, once a short-lived worker finds a GPU (Bellinge 6 h at one tier: 13.7 s of 2D against
+  28-42 s on the OpenMP plugin). Any other model, and a Mac whose worker finds no GPU, keeps AUTO's earlier choice,
+  with a line saying why ("AUTO did not select the Metal surface window: ..."). AUTO never selects face offload,
+  which is 10-30 % slower than the OpenMP plugin, and `FV_BACKEND AUTO` stays on the CPU. An in-scope model's results
+  change on such a Mac: the window computes in single precision, within the gates of the window's qualification
+  (2D continuity within 0.001 % of the OpenMP plugin). The window's scope is one function shared by the worker, the
+  plugin and the factory (`FaceProtocol.hpp` `windowOutOfScope`); gate `BackendSafety.MetalWindowScopeNamesEveryExclusion`
+  and the AUTO cases of `tests/gpu/check_metal_fv.py`.
+- **`BACKEND METAL` runs the surface window by default for a model in its scope.** `OPENSWMM_2D_METAL_WINDOW=0`
+  keeps face offload and `=1` still requires the window; other models use face offload as before. The run names
+  the mode: "Metal window (Kokkos SYCL)" or "Metal faces (Kokkos SYCL)".
+- **The macOS arm64 engine package ships the Metal worker with the runtime it needs.** `cmake --install` copies the
+  AdaptiveCpp runtime, its Metal and OpenMP backends, the JIT translators, the LLVM, zstd and OpenMP libraries they
+  load, the Metal device library and their license texts into `lib/OpenSWMMMetal` beside the worker
+  (`scripts/bundle_metal_runtime.py`, about 125 MB, mostly LLVM); a build-tree worker used to need the toolchain that
+  built it. The release workflow builds the worker against the pinned Kokkos fork and checks that the packaged worker
+  starts with that toolchain moved away (`bundle_metal_runtime.py --check`). The worker needs the macOS the bundled
+  LLVM was built for (26 or later); on an older Mac an explicit Metal request fails and AUTO keeps its other
+  choices. The engine and the OpenMP plugin still load on macOS 11.
+- **`pip install openswmm` on an Apple silicon Mac with macOS 26 or later gets the Metal worker.** The release builds
+  a second set of macOS arm64 wheels with the worker and its runtime beside the engine in `openswmm/engine`, tagged
+  `macosx_26_0_arm64` (about 36 MB more per wheel); pip prefers them on macOS 26 and later, and older Macs keep the
+  `macosx_11_0_arm64` wheels without Metal. The workflow checks each wheel's tag and bundle, and the smoke test checks
+  that pip chooses the Metal wheel and that its worker starts on a runner that never had the toolchain.
+
+- **Results change for `FLOW_ROUTING FV` models that start with dry conduits: a conduit between two dry nodes starts
+  dry.** SWMM floors every initial link depth at 1e-4 ft, which the dynamic wave carries harmlessly, and the
+  finite-volume cells were seeded from that depth, so every dry conduit started with a 1e-4 ft film of water. On a level
+  dry bed the film stayed at rest: on the SWASHES Ritter dam break every node ahead of the front read 3.048e-5 m out to
+  the wall, and the front read 84 stations ahead of the analytic one (now 4). The film was booked as initial storage, so
+  continuity was unaffected. The film had also hidden a gap in `FV_COMPACTION`: a dry junction fed by an inflow or a
+  structure kept its conduit ports off the work list until its head was seen above the invert, so a dry culvert fed
+  120 cfs flooded its inlet on the first step. Those ports are now active while the node is fed, and the run matches the
+  uncompacted one bit for bit. The dynamic wave is unchanged. Gates `FvEngine.DryConduitsStartDryAheadOfADamBreak` and
+  `FvNetwork.FedDryJunctionPortsMatchTheFullSweepUnderCompaction`. (#226)
+- **Results change for 2D `FULL_SWE` models with `RECONSTRUCTION_ORDER 2` and wall boundaries: a lake at rest stays at
+  rest.** The reflecting wall flux reads each wall cell's state reconstructed at the wall face midpoint, and the
+  Barth-Jespersen limiter bounded only the connected interior faces, so the wall-face extrapolation was unlimited. On a
+  walled strip, where every cell touches a wall, a closed basin that started exactly at rest left it from rounding level
+  and reached 0.19 m and 1.3 m/s by 200 s (flat bed; 0.18 m over the SWASHES immersed bump), at every CFL the engine
+  accepts. The wall faces now take the same bound as the connected faces, on the CPU and in the Kokkos plugin; both
+  strips stay at rest to 1e-14 m over 1000 s at CFL 0.1-0.5. The manuals also give the gradient fit as the weighted
+  least squares the solver uses, not Green-Gauss. Gate `LakeAtRestOrder2.*`. (#228)
 - **A run on a reopened engine handle prints the same Flow Routing Continuity as on a fresh handle.** The printed flow
   terms integrate each routing step's rates over two half steps, the first with the previous step's rates; the engine
   kept those rates from the previous run on the handle, so a reopened run's first step added half a step of the last

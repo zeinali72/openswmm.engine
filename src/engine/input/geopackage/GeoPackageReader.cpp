@@ -222,6 +222,8 @@ static XsectShape parse_xsect_shape(const std::string& s) {
         return XsectShape::VERT_ELLIPSE;
     if (s == "ARCH")
         return XsectShape::ARCH;
+    if (s == "POLYGON")
+        return XsectShape::POLYGON;
     return XsectShape::CIRCULAR;
 }
 
@@ -390,6 +392,8 @@ static void apply_option_2d(SimulationContext& ctx, const std::string& key,
         o->coupling_rim_band = std::stod(val);
     else if (key == "2D_COUPLING_EQUALIZE")
         o->coupling_equalize = (val == "YES") ? 1 : 0;
+    else if (key == "2D_COUPLING_BLOWOUT_DURATION")
+        o->coupling_blowout_duration = std::stod(val);
     else if (key == "2D_COUPLING_COEFFS") {
         double preset = 0.0;
         if (nodecoupling2d::parseValue(NodeCoupling2DKey::COEFFS, val, preset).empty())
@@ -448,6 +452,10 @@ static void apply_option_2d(SimulationContext& ctx, const std::string& key,
         if (val != "1" && val != "2")
             throw std::runtime_error("Invalid 2D_RECONSTRUCTION_ORDER");
         o->reconstruction_order = val == "2" ? 2 : 1;
+    } else if (key == "2D_ORDER2_TIME_SCHEME") {
+        if (val != "RK2" && val != "HANCOCK")
+            throw std::runtime_error("Invalid 2D_ORDER2_TIME_SCHEME");
+        o->order2_time_scheme = val == "HANCOCK" ? 1 : 0;
     } else if (key == "2D_BACKEND")
         o->backend = (val == "CPU")      ? twoD::Backend2D::CPU
                      : (val == "OMP")    ? twoD::Backend2D::OMP
@@ -526,8 +534,8 @@ static void apply_option_2d(SimulationContext& ctx, const std::string& key,
 static void read_options(sqlite3* db, SimulationContext& ctx, const std::string& sim_id) {
     auto stmt = prepare(db, "SELECT key, value FROM options WHERE simulation_id = ?");
     bind_text(stmt.get(), 1, sim_id);
-    // Finite volume rows are [OPTIONS] tokens (FvOptionRows.hpp); they are
-    // collected here and parsed by the input file's own option handler.
+    // Finite volume rows and DW_BACKEND are [OPTIONS] tokens (FvOptionRows.hpp);
+    // they are collected here and parsed by the input file's own option handler.
     std::vector<std::string> fv_lines;
 
     while (sqlite3_step(stmt.get()) == SQLITE_ROW) {
@@ -687,9 +695,12 @@ static void read_options(sqlite3* db, SimulationContext& ctx, const std::string&
                     if (!token.empty())
                         ctx.options.rpt_link_names.push_back(token);
             }
-        } else if (key == "CRS")
+        } else if (key == "CRS") {
+            // Both stores, as the .inp reader fills them: swmm_options_get("CRS") reads the
+            // [OPTIONS] one.
+            ctx.options.crs = val;
             ctx.spatial.crs = val;
-        else if (key == "MAP_UNITS")
+        } else if (key == "MAP_UNITS")
             ctx.spatial.map_units = val;
         else if (key == "MAP_X1")
             ctx.spatial.map_x1 = std::stod(val);
@@ -701,18 +712,21 @@ static void read_options(sqlite3* db, SimulationContext& ctx, const std::string&
             ctx.spatial.map_y2 = std::stod(val);
         else if (key.rfind("2D_", 0) == 0)
             apply_option_2d(ctx, key, val);
-        else if (key.rfind("FV_", 0) == 0)
+        else if (key.rfind("FV_", 0) == 0 || key == "DW_BACKEND")
             fv_lines.push_back(key + " " + val);
     }
     if (!fv_lines.empty()) {
         // The parser also finishes the whole [OPTIONS] section: lines without a
         // report start date reset the report start to the start date. Keep
-        // every option read above and take only the finite volume options.
+        // every option read above and take only the finite volume options and
+        // DW_BACKEND.
         const SimulationOptions read_so_far = ctx.options;
         input::handle_options(ctx, fv_lines);
         const auto fv = ctx.options.fv;
+        const auto dw_backend = ctx.options.dw_backend;
         ctx.options = read_so_far;
         ctx.options.fv = fv;
+        ctx.options.dw_backend = dw_backend;
     }
 }
 
@@ -945,6 +959,38 @@ static void resolve_outfall_route_to(sqlite3* db, SimulationContext& ctx,
  *     registries and serializes access.
  * @param[in] sim_id Borrowed simulation catalogue key used to filter rows; not normalized.
  */
+/**
+ * @brief Read each storage node's footprint from the storage_polygons table.
+ *
+ * A file written before the table existed has none. Rows naming no node are skipped.
+ *
+ * @param[in] db Borrowed readable SQLite connection.
+ * @param[in,out] ctx Context whose nodes are already read.
+ * @param[in] sim_id Simulation whose rows are read.
+ */
+static void read_storage_polygons(sqlite3* db, SimulationContext& ctx, const std::string& sim_id) {
+    if (!table_exists(db, "storage_polygons"))
+        return;
+    auto stmt = prepare(
+        db, "SELECT node_id, geom FROM storage_polygons WHERE simulation_id = ? ORDER BY fid");
+    bind_text(stmt.get(), 1, sim_id);
+    auto& sx = ctx.spatial.storage_polygon_x;
+    auto& sy = ctx.spatial.storage_polygon_y;
+    while (sqlite3_step(stmt.get()) == SQLITE_ROW) {
+        const int n = ctx.node_names.find(column_text(stmt.get(), 0));
+        if (n < 0 || column_is_null(stmt.get(), 1))
+            continue;
+        const auto u = static_cast<std::size_t>(n);
+        if (sx.size() <= u) {
+            sx.resize(u + 1);
+            sy.resize(u + 1);
+        }
+        auto mp = decode_multipolygon(column_blob(stmt.get(), 1));
+        sx[u] = std::move(mp.xs);
+        sy[u] = std::move(mp.ys);
+    }
+}
+
 static void read_links(sqlite3* db, SimulationContext& ctx, const std::string& sim_id) {
     // Phase 7: slim base row; subtype config comes from the child tables below.
     auto stmt =
@@ -1039,7 +1085,9 @@ static void read_links(sqlite3* db, SimulationContext& ctx, const std::string& s
         // the .gpkg stores). Keep them verbatim for serialization, and rebuild
         // y_full/w_max/y_bot/r_bot applying the SAME display→internal scaling
         // convert_inputs_to_internal would (since that global pass is skipped for
-        // gpkg loads). Keep this in lock-step with that function's xsect block.
+        // gpkg loads). Keep this in lock-step with that function's xsect block,
+        // down to the operation: it divides by the factor. Multiplying by the
+        // inverse gives 0.9 m a different last bit, which a run grows.
         const double g1 = column_double(stmt.get(), 11);
         const double g2 = column_double(stmt.get(), 12);
         const double g3 = column_double(stmt.get(), 13);
@@ -1051,27 +1099,27 @@ static void read_links(sqlite3* db, SimulationContext& ctx, const std::string& s
         const XsectShape shp = ctx.links.xsect_shape[idx];
         if (shp != XsectShape::IRREGULAR && shp != XsectShape::STREET_XSECT) {
             const int us = ucf::getUnitSystem(static_cast<int>(ctx.options.flow_units));
-            const double inv_len = ucf::Ucf_inv[ucf::LENGTH][static_cast<std::size_t>(us)];
-            ctx.links.xsect_y_full[idx] = g1 * inv_len; // geom1 (depth/diameter) — always a length
+            const double len = ucf::Ucf[ucf::LENGTH][static_cast<std::size_t>(us)];
+            ctx.links.xsect_y_full[idx] = g1 / len; // geom1 (depth/diameter) — always a length
             if (shp != XsectShape::CUSTOM)
-                ctx.links.xsect_w_max[idx] = (shp != XsectShape::FORCE_MAIN)
-                                                 ? g2 * inv_len
-                                                 : g2; // geom2 (width); FM = H-W C
+                ctx.links.xsect_w_max[idx] =
+                    (shp != XsectShape::FORCE_MAIN) ? g2 / len : g2; // geom2 (width); FM = H-W C
             ctx.links.xsect_y_bot[idx] =
                 (shp == XsectShape::RECT_TRIANG || shp == XsectShape::RECT_ROUND ||
                  shp == XsectShape::MODBASKETHANDLE)
-                    ? g3 * inv_len
+                    ? g3 / len
                     : g3;                    // geom3 (length only for these)
             ctx.links.xsect_r_bot[idx] = g4; // geom4 (dimensionless / not convert-scaled)
         }
-        // xsect named reference (IRREGULAR/STREET/CUSTOM): transect/street/
-        // shape-curve NAME kept in pump_curve_name (resolve_cross_references
-        // re-resolves it); other shapes resolve to a [CURVES] index.
+        // xsect named reference (IRREGULAR/STREET/CUSTOM/POLYGON): transect/street/
+        // shape-curve/XPOLYGON curve NAME kept in pump_curve_name
+        // (resolve_cross_references re-resolves it); other shapes resolve to a
+        // [CURVES] index.
         if (!column_is_null(stmt.get(), 15)) {
             std::string ref_name = column_text(stmt.get(), 15);
             const XsectShape rshp = ctx.links.xsect_shape[idx];
             if (rshp == XsectShape::IRREGULAR || rshp == XsectShape::STREET_XSECT ||
-                rshp == XsectShape::CUSTOM) {
+                rshp == XsectShape::CUSTOM || rshp == XsectShape::POLYGON) {
                 ctx.links.pump_curve_name[idx] = ref_name;
                 ctx.links.xsect_curve[idx] = -1;
             } else {
@@ -1272,6 +1320,8 @@ static void read_subcatchments(sqlite3* db, SimulationContext& ctx, const std::s
             std::string gage = column_text(stmt.get(), 4);
             int gi = ctx.gage_names.find(gage);
             ctx.subcatches.gage[idx] = gi;
+            // Kept for an undefined gage, as the .inp reader keeps it.
+            ctx.subcatches.gage_name[static_cast<std::size_t>(idx)] = gage;
         }
 
         ctx.subcatches.area[idx] = column_double(stmt.get(), 5);
@@ -1329,8 +1379,8 @@ static void read_subcatchments(sqlite3* db, SimulationContext& ctx, const std::s
  */
 static void read_rain_gages(sqlite3* db, SimulationContext& ctx, const std::string& sim_id) {
     auto stmt = prepare(
-        db, "SELECT gage_id, geom, rain_type, rain_interval, snow_catch, data_source, source_name "
-            "FROM rain_gages WHERE simulation_id = ? ORDER BY fid");
+        db, "SELECT gage_id, geom, rain_type, rain_interval, snow_catch, data_source, source_name, "
+            "station_id, rain_units FROM rain_gages WHERE simulation_id = ? ORDER BY fid");
     bind_text(stmt.get(), 1, sim_id);
 
     while (sqlite3_step(stmt.get()) == SQLITE_ROW) {
@@ -1372,6 +1422,11 @@ static void read_rain_gages(sqlite3* db, SimulationContext& ctx, const std::stri
             ctx.gages.ts_name[static_cast<size_t>(idx)] = src;
             ctx.gages.ts_index[idx] = ctx.find_timeseries(src);
         }
+        // A rain file's station and units (NULL in files written before they were kept).
+        if (!column_is_null(stmt.get(), 7))
+            ctx.gages.station_id[static_cast<size_t>(idx)] = column_text(stmt.get(), 7);
+        if (!column_is_null(stmt.get(), 8))
+            ctx.gages.rain_units[static_cast<size_t>(idx)] = column_text(stmt.get(), 8) == "MM";
     }
 }
 
@@ -1391,8 +1446,12 @@ static void read_rain_gages(sqlite3* db, SimulationContext& ctx, const std::stri
  * @param[in] sim_id Borrowed simulation catalogue key used to filter rows; not normalized.
  */
 static void read_curves(sqlite3* db, SimulationContext& ctx, const std::string& sim_id) {
-    auto stmt = prepare(db, "SELECT curve_id, curve_type, x_value, y_value "
-                            "FROM curves WHERE simulation_id = ? ORDER BY fid");
+    // Files written before XPOLYGON curves have no bulge column: every segment
+    // of theirs is straight.
+    const bool has_bulge = column_exists(db, "curves", "bulge");
+    auto stmt = prepare(db, std::string("SELECT curve_id, curve_type, x_value, y_value, ") +
+                                (has_bulge ? "bulge" : "0") +
+                                " FROM curves WHERE simulation_id = ? ORDER BY fid");
     bind_text(stmt.get(), 1, sim_id);
 
     std::string prev_name;
@@ -1413,6 +1472,8 @@ static void read_curves(sqlite3* db, SimulationContext& ctx, const std::string& 
         double y = column_double(stmt.get(), 3);
         ctx.tables[idx].x.push_back(x);
         ctx.tables[idx].y.push_back(y);
+        if (ctx.tables[idx].type == TableType::CURVE_XPOLYGON)
+            ctx.tables[idx].bulge.push_back(column_double(stmt.get(), 4));
     }
 }
 
@@ -2412,7 +2473,7 @@ static void read_lid_usage(sqlite3* db, SimulationContext& ctx, const std::strin
         return;
     auto stmt = prepare(db, "SELECT subcatch_id, lid_id, number, area, width, init_sat, "
                             "from_imperv, to_perv, rpt_file, drain_to, from_perv "
-                            "FROM lid_usage WHERE simulation_id = ?");
+                            "FROM lid_usage WHERE simulation_id = ? ORDER BY fid");
     bind_text(stmt.get(), 1, sim_id);
 
     while (sqlite3_step(stmt.get()) == SQLITE_ROW) {
@@ -3267,6 +3328,7 @@ int read_model(sqlite3* db, SimulationContext& ctx, const std::string& simulatio
         ctx.gpkg_units_internal = true;
         read_options(db, ctx, simulation_id);
         read_nodes(db, ctx, simulation_id);
+        read_storage_polygons(db, ctx, simulation_id);
         if (column_exists(db, "nodes", "storage_area")) {
             auto areas =
                 prepare(db, "SELECT node_id, storage_area FROM nodes WHERE simulation_id = ?");
@@ -3371,11 +3433,34 @@ int read_model(sqlite3* db, SimulationContext& ctx, const std::string& simulatio
             }
         }
 
-        // Slice IO-8 — hydrate external-file slots from Part D tables
-        // and materialise scratch files. Skipped when no scratch_dir
-        // was provided (callers that only need model definition).
-        read_model_supplement(db, ctx, simulation_id);
-        read_external_content(db, ctx, simulation_id, scratch_dir);
+        // A version-2 model stores its input files' bytes: restore them beside the
+        // container and point the model at them. An older model rebuilds its input
+        // files from the Part D tables instead (Slice IO-8), skipped when no
+        // scratch_dir was provided (callers that only need model definition).
+        const int supplement = read_model_supplement(db, ctx, simulation_id);
+        // Before version 2 the writer stored pump startup/shutoff depths in internal feet,
+        // which the engine converts again when it resolves the model: give them back as
+        // authored.
+        if (supplement < 2) {
+            const double len = ucf::Ucf[ucf::LENGTH][static_cast<std::size_t>(
+                ucf::getUnitSystem(static_cast<int>(ctx.options.flow_units)))];
+            for (auto* depths :
+                 {&ctx.link_subtypes.pumps.startup, &ctx.link_subtypes.pumps.shutoff})
+                for (double& depth : *depths)
+                    if (depth > 0.0)
+                        depth *= len;
+        }
+        if (supplement >= 2) {
+            if (!scratch_dir.empty()) {
+                const char* source = sqlite3_db_filename(db, "main");
+                auto folder =
+                    openswmm::io::utf8_path(source && *source ? source : ctx.inp_file_path);
+                folder += ".resources";
+                external_inputs::restore(ctx, read_external_inputs(db, simulation_id),
+                                         folder / "inputs");
+            }
+        } else
+            read_external_content(db, ctx, simulation_id, scratch_dir);
         return 0;
     } catch (const std::exception& error) {
         ctx.errors.push_back(error.what());

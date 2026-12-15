@@ -2966,6 +2966,137 @@ TEST(FvEngine, RitterDryBedFrontOnAJunctionChain) {
 }
 
 /**
+ * @brief A conduit between two dry nodes starts dry, and the bed ahead of a dam break stays dry.
+ *
+ * Legacy initLinkDepths floors every dry conduit at FUDGE (1e-4 ft), which the
+ * dynamic wave carries harmlessly. The finite-volume cells were seeded from that
+ * depth, so every dry cell started with 1e-4 ft of water: on the SWASHES Ritter
+ * deck every node ahead of the front read 3.048e-5 m out to the wall, and the
+ * benchmark front landed 84 cells ahead (#226). Here 0.1 ft is held upstream of
+ * a dry level bed; the front cannot travel past x = 30 ft in 1 s, so every
+ * conduit and node from x = 50 ft on must read exactly zero, at the start and
+ * after 1 s. Pre-fix they read 1e-4 ft.
+ */
+TEST(FvEngine, DryConduitsStartDryAheadOfADamBreak) {
+    const int n = 20, wet_nodes = 6, first_dry_link = 10;
+    const std::string base = outDir() + "/dry_seed_dam_break_fv";
+    {
+        std::ofstream os(base + ".inp");
+        os << "[OPTIONS]\nFLOW_UNITS CFS\nFLOW_ROUTING FV\nSTART_DATE 01/01/2026\n"
+              "END_DATE 01/01/2026\nEND_TIME 00:00:01\nREPORT_STEP 0:00:01\nROUTING_STEP 0.1\n"
+              "VARIABLE_STEP 0\nMIN_SURFAREA 0.01\nMIN_SLOPE 0\nTHREADS 1\n[JUNCTIONS]\n";
+        for (int i = 0; i < n; ++i)
+            os << "J" << i << " 0 10 " << (i < wet_nodes ? 0.1 : 0.0) << " 0 0\n";
+        os << "[OUTFALLS]\nDN 0 FREE NO\n[CONDUITS]\n";
+        for (int i = 0; i < n; ++i)
+            os << "C" << i << " J" << i << " " << (i == n - 1 ? "DN" : "J" + std::to_string(i + 1))
+               << " 5 0.0001 0 0\n";
+        os << "[XSECTIONS]\n";
+        for (int i = 0; i < n; ++i)
+            os << "C" << i << " RECT_OPEN 1 5 0 0 1\n";
+    }
+    openswmm::SWMMEngine engine;
+    ASSERT_EQ(
+        engine.open((base + ".inp").c_str(), (base + ".rpt").c_str(), (base + ".out").c_str()), 0);
+    ASSERT_EQ(engine.initialize(), 0);
+    ASSERT_EQ(engine.start(0), 0);
+    auto& ctx = engine.context();
+    auto expectDryAhead = [&](const char* when) {
+        for (int i = first_dry_link; i < n; ++i) {
+            const int j = ctx.link_names.find("C" + std::to_string(i));
+            ASSERT_GE(j, 0);
+            EXPECT_EQ(ctx.links.depth[static_cast<std::size_t>(j)], 0.0) << "C" << i << " " << when;
+            EXPECT_EQ(ctx.links.volume[static_cast<std::size_t>(j)], 0.0)
+                << "C" << i << " " << when;
+            if (i == first_dry_link)
+                continue;
+            const int nd = ctx.node_names.find("J" + std::to_string(i));
+            ASSERT_GE(nd, 0);
+            EXPECT_EQ(ctx.nodes.depth[static_cast<std::size_t>(nd)], 0.0)
+                << "J" << i << " " << when;
+        }
+    };
+    expectDryAhead("at the start");
+    double elapsed = 0.0;
+    do {
+        ASSERT_EQ(engine.step(&elapsed), 0) << engine.last_error_message();
+    } while (elapsed > 0.0);
+    expectDryAhead("after 1 s");
+    // The dam break itself ran: water left the reservoir.
+    const int dam = ctx.node_names.find("J" + std::to_string(wet_nodes));
+    ASSERT_GE(dam, 0);
+    EXPECT_GT(ctx.nodes.depth[static_cast<std::size_t>(dam)], 0.01);
+    ASSERT_EQ(engine.end(), 0);
+}
+
+namespace {
+
+/**
+ * @brief Run a deck from the fv_order2 data folder through swmm_engine_run.
+ *
+ * The deck is copied into the test output folder first so its report and binary output land
+ * there. A run that stops (ERROR 14, a diverged FV step) fails runModel's return-code check.
+ *
+ * @param[in] deck File name under tests/unit/engine/data/fv_order2.
+ * @param[in] tag Output basename under the test output folder.
+ * @return Parsed report of the run.
+ */
+RunResult runOrder2Deck(const std::string& deck, const std::string& tag) {
+    const std::string src = std::string(OPENSWMM_FV_UNIT_DATA_DIR) + "/fv_order2/" + deck;
+    const std::string inp = outDir() + "/" + tag + ".inp";
+    {
+        std::ifstream is(src, std::ios::binary);
+        std::ofstream os(inp, std::ios::binary);
+        os << is.rdbuf();
+    }
+    return runModel(inp);
+}
+
+std::string fileBytes(const std::string& path) {
+    std::ifstream is(path, std::ios::binary);
+    std::ostringstream ss;
+    ss << is.rdbuf();
+    return ss.str();
+}
+
+} // namespace
+
+/**
+ * @brief The SWASHES Thacker bowl runs to its end at FV_ORDER 2 on a one-cell-per-conduit chain.
+ *
+ * 200 conduits of 2 cm over a parabolic bed, a planar surface at rest, 10 s. Every cell is a
+ * chain end (ordinary junctions end chains), so no cell has a stencil; kept on the second-order
+ * face path with zeroed slopes, the thin film beside the moving front took a bed source its
+ * faces did not balance and the run stopped with ERROR 14 at step 145, -1409 ft/s in C0174
+ * (#229). Cells without a stencil are first order now, and the run completes; its depth error
+ * equals the order-1 run's.
+ */
+TEST(FvEngine, Order2ThackerBowlRunsToTheEnd) {
+    const RunResult r = runOrder2Deck("thacker_planar_1d_order2.inp", "order2_thacker");
+    ASSERT_TRUE(r.parsed) << "the run did not reach its report";
+    EXPECT_LT(std::fabs(r.continuity_pct), 0.5)
+        << "flow routing continuity " << r.continuity_pct << " %";
+}
+
+/**
+ * @brief At one cell per conduit, FV_ORDER 2 is FV_ORDER 1, bit for bit.
+ *
+ * The SWASHES transcritical bump, 25 conduits of 1 m. With every cell a chain end there is no
+ * slope to reconstruct; the old second-order path still bed-extrapolated the face depths under a
+ * flat surface and velocity and applied the centred bed source, and read l1 17.8 % against
+ * 5.2 % at order 1 with MINMOD and VANLEER bit-identical (#229). Now the two decks produce the
+ * same binary output.
+ */
+TEST(FvEngine, Order2WithOneCellPerConduitMatchesOrder1) {
+    ASSERT_TRUE(runOrder2Deck("bump_transcritical_order1.inp", "order2_bump_o1").parsed);
+    ASSERT_TRUE(runOrder2Deck("bump_transcritical_order2.inp", "order2_bump_o2").parsed);
+    const std::string a = fileBytes(outDir() + "/order2_bump_o1.out"),
+                      b = fileBytes(outDir() + "/order2_bump_o2.out");
+    ASSERT_GT(a.size(), 1000u);
+    EXPECT_EQ(a, b) << "order 2 differs from order 1 where no cell has a stencil";
+}
+
+/**
  * @brief A pressurized column behind a sealed dead end starts, and stays, at rest.
  *
  * Router::initFv seeded every conduit from links.depth, which legacy

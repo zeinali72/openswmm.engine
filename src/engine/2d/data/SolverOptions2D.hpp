@@ -34,6 +34,7 @@
 #include <string>
 #include <vector>
 
+#include "../../core/Constants.hpp"
 #include "../../core/FilePathPair.hpp"
 #include "../../math/PortableMathKernels.hpp"
 
@@ -324,8 +325,8 @@ struct SolverOptions2D {
     int infil_memory = 1; ///< 0 OFFER, 1 APPLIED
     /// [2D_OPTIONS] RECONSTRUCTION_ORDER 1|2 — FULL_SWE only: 1 = piecewise
     /// constant (first-order Godunov, forward Euler); 2 = MUSCL on (eta, h, u, v)
-    /// with limited Green-Gauss / wet-shoreline gradients + SSP-RK2
-    /// (global-dt mode; LTS_TIERS > 1 is reduced to 1 with a warning).
+    /// with limited Green-Gauss / wet-shoreline gradients, advanced in time by
+    /// ORDER2_TIME_SCHEME (global-dt mode; LTS_TIERS > 1 is reduced to 1 with a warning).
     int reconstruction_order = 1;
     /// Max marcher step (s): caps film-cell CFL steps (and thus the LTS tier
     /// spread) and the co-advance sync-batch span.
@@ -374,6 +375,10 @@ struct SolverOptions2D {
     /// -1 = DEFAULT, on for every junction coupling (it was on only under WEIR_ORIFICE: an
     /// ORIFICE point at a rim-full junction then reversed nearly every window).
     int8_t coupling_equalize = -1;
+    /// [2D_OPTIONS] COUPLING_BLOWOUT_DURATION — seconds a blown sealed lid
+    /// (a coupled node with SurDepth > 0) stays open before it is capped
+    /// again; a node's BLOWOUT_DURATION overrides it. 0 = never re-cap.
+    double coupling_blowout_duration = constants::SEC_PER_DAY;
     bool report_2d = true; ///< Write 2D results to output
 
     // ---- Results-file size controls (plans/2D_OUTPUT_FLOAT32_AND_VARIABLE_SELECTION_PLAN) ----
@@ -659,6 +664,20 @@ struct SolverOptions2D {
      *  for flows, unlike lengths — so the writers divide edge_bc_flow by this
      *  before emitting. Never parsed/persisted. */
     double bc_flow_to_si_applied = 1.0;
+
+    /// [2D_OPTIONS] ORDER2_TIME_SCHEME RK2|HANCOCK — how RECONSTRUCTION_ORDER 2 (FULL_SWE)
+    /// advances in time. RK2 (default): two forward-Euler stages, each reconstructing and solving
+    /// every face, then the average (SSP-RK2). HANCOCK: MUSCL-Hancock, one stage whose face
+    /// traces are advanced half a step by the cell's own gradients, so each face is solved once
+    /// per step. CPU marcher only (OPENSWMM_GPU_CAP_SWE_HANCOCK). Coupled owners (groundwater,
+    /// sources, live passive exchange, checkpoints) treat HANCOCK as single-stage, like order 1.
+    /// Kept last so a surface plugin built against older headers reads an unchanged layout.
+    int order2_time_scheme = 0; ///< 0 RK2, 1 HANCOCK
+
+    /// The two-stage RK2 step is in effect (RECONSTRUCTION_ORDER 2 with ORDER2_TIME_SCHEME RK2):
+    /// the coupled owners' stage receipts, half legs and RK2 checkpoint formats apply. False at
+    /// order 1 and for HANCOCK, which take the single-stage paths.
+    bool rk2Stages() const noexcept { return reconstruction_order == 2 && order2_time_scheme == 0; }
 };
 
 } // namespace openswmm::twoD

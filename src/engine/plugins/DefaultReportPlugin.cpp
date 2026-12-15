@@ -84,7 +84,7 @@ static const char* XsectShapeWords[] = {
     "HORSESHOE",    "GOTHIC",          "CATENARY",    "SEMIELLIPTICAL",  "BASKETHANDLE",
     "SEMICIRCULAR", "RECT_TRIANGULAR", "RECT_ROUND",  "HORIZ_ELLIPSE",   "VERT_ELLIPSE",
     "ARCH",         "IRREGULAR",       "CUSTOM",      "FORCE_MAIN",      "STREET",
-    "DUMMY"};
+    "DUMMY",        "POLYGON"};
 
 // ---------------------------------------------------------------------------
 // Date/time helpers using DateTime.hpp
@@ -775,7 +775,7 @@ void DefaultReportPlugin::write_preamble(std::FILE* f, const SimulationContext& 
 
                     int shape = static_cast<int>(ctx.links.xsect_shape[ui]);
                     const char* shape_str =
-                        (shape >= 0 && shape <= 25) ? XsectShapeWords[shape] : "CIRCULAR";
+                        (shape >= 0 && shape <= 26) ? XsectShapeWords[shape] : "CIRCULAR";
                     // legacy names a CUSTOM / IRREGULAR / STREET section by its
                     // curve, transect or street
                     const auto xs = ctx.links.xsect_shape[ui];
@@ -948,6 +948,36 @@ void DefaultReportPlugin::write_preamble(std::FILE* f, const SimulationContext& 
         // TPA pressure closure (issue #156 Phase 4): FV, non-default only.
         if (rm == 3 && opt.fv.pressure_closure == 1) {
             std::fprintf(f, "\n  Pressure Closure ......... TPA");
+        }
+
+        // Shown only when a compiled section is in play: under EXACT, or when a
+        // POLYGON section compiled under LEGACY. A plain LEGACY run keeps the
+        // report header every existing model had, like the other v6-only
+        // options below.
+        if (opt.xsect_geometry == XsectGeometryMode::EXACT || !ctx.cheb_sections.empty()) {
+            const char* xg_name =
+                (opt.xsect_geometry == XsectGeometryMode::EXACT) ? "EXACT" : "LEGACY";
+            std::fprintf(f, "\n  Cross-Section Geometry ... %s", xg_name);
+        }
+
+        // promptperf.md Phase C diagnostic: a compiled ChebSection is shared
+        // (memoized) across every link with an identical geometric identity
+        // — POLYGON links on the same (curve, scale, open flag), and, under
+        // XSECT_GEOMETRY EXACT, built-in shapes on the same (shape, y_full,
+        // w_max) — see PostParseResolver.cpp. Recomputed here from the
+        // resolved link/section state rather than cached at build time, so
+        // it can never drift from what the run actually used.
+        if (!ctx.cheb_sections.empty()) {
+            int n_compiled = 0;
+            for (std::size_t li = 0; li < ctx.links.xsect_cheb_idx.size(); ++li)
+                if (ctx.links.xsect_cheb_idx[li] >= 0)
+                    ++n_compiled;
+            // Slots released by run-time section changes hold no section in use.
+            const int n_unique =
+                static_cast<int>(ctx.cheb_sections.size() - ctx.cheb_free_slots.size());
+            std::fprintf(f, "\n  Compiled Cross-Sections .. %d link%s -> %d unique section%s",
+                         n_compiled, (n_compiled == 1 ? "" : "s"), n_unique,
+                         (n_unique == 1 ? "" : "s"));
         }
 
         // Unsteady friction (issue #156): applies to DW and FV alike.
@@ -1957,10 +1987,14 @@ void DefaultReportPlugin::write_results(std::FILE* f, const SimulationContext& c
                 for (const auto& ms : ctx.courant_crit_list) { // ranked, capped (#41)
                     ++k;
                     if (ms.obj_type == 0)
-                        std::fprintf(f, "\n  Node %s", ctx.node_names.name_of(ms.index).c_str());
+                        std::fprintf(f, "\n  Node %s (%.2f%%)",
+                                     ctx.node_names.name_of(ms.index).c_str(), ms.value);
+                    else if (ms.obj_type == 2)
+                        std::fprintf(f, "\n  Node %s (%.2f%%, pressure)",
+                                     ctx.node_names.name_of(ms.index).c_str(), ms.value);
                     else
-                        std::fprintf(f, "\n  Link %s", ctx.link_names.name_of(ms.index).c_str());
-                    std::fprintf(f, " (%.2f%%)", ms.value);
+                        std::fprintf(f, "\n  Link %s (%.2f%%)",
+                                     ctx.link_names.name_of(ms.index).c_str(), ms.value);
                 }
                 if (k == 0)
                     std::fprintf(f, "\n  None");
@@ -2700,6 +2734,45 @@ void DefaultReportPlugin::write_results(std::FILE* f, const SimulationContext& c
             WRITE(f, "");
             WRITE(f, "");
         }
+    }
+
+    // Coupled Node Blowout Summary: each 2D-coupled node with a sealed lid
+    // (SurDepth > 0): how often the lid blew out, when it first did, how long
+    // it stayed blown out and its state at the end of the run.
+    if (!ctx.coupled_lid_nodes.empty()) {
+        static const char* const kLidStates[] = {"-", "SEALED", "BLOWN OUT"};
+        WRITE(f, "****************************");
+        WRITE(f, "Coupled Node Blowout Summary");
+        WRITE(f, "****************************");
+        std::fprintf(f, "\n");
+        std::fprintf(
+            f,
+            "\n  ------------------------------------------------------------------------------");
+        std::fprintf(f, "\n  %-20s %10s %10s %14s %10s   %s", "", "Surcharge", "", "First Blowout",
+                     "Hours", "State");
+        std::fprintf(f, "\n  %-20s %10s %10s %14s %10s   %s", "Node", "Depth", "Blowouts",
+                     "days hr:min", "Blown", "at End");
+        std::fprintf(f, "\n  %-20s %10s", "", len_word);
+        std::fprintf(
+            f,
+            "\n  ------------------------------------------------------------------------------");
+        for (const int n : ctx.coupled_lid_nodes) {
+            const auto i = static_cast<std::size_t>(n);
+            std::fprintf(f, "\n  %-20s %10.2f %10d", ctx.node_names.name_of(n).c_str(),
+                         ctx.nodes.sur_depth[i] * len_ucf, ctx.coupled_blowout_count[i]);
+            if (ctx.coupled_first_blowout[i] > 0.0) {
+                int days, hrs, mins;
+                elapsedToParts(ctx.coupled_first_blowout[i], ctx.options.report_start, days, hrs,
+                               mins);
+                std::fprintf(f, "    %4d  %02d:%02d", days, hrs, mins);
+            } else {
+                std::fprintf(f, " %14s", "-");
+            }
+            std::fprintf(f, " %10.2f   %s", ctx.coupled_time_blown[i] / 3600.0,
+                         kLidStates[ctx.lidStateCode(n)]);
+        }
+        WRITE(f, "");
+        WRITE(f, "");
     }
 
 #endif

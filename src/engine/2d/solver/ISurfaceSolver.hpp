@@ -145,10 +145,27 @@ public:
      *
      * @param[in] t0 Finite elapsed simulation time, seconds.
      * @note Requires initialized retained model arrays, exclusive solver access, and that every
-     * edited cell is pinned. A backend with its own copy of the volumes uploads them and
-     * refreshes head and depth. Backend errors may propagate.
+     * edited cell is pinned and holds the host closure's head and depth beside its volume (as
+     * OutfallExchange::apply writes them). A backend with its own copy of the arrays uploads
+     * those three values of each pinned cell. Backend errors may propagate.
      */
     virtual void syncPinnedVolumes(double t0) { (void)t0; }
+
+    /**
+     * @brief Take host edits to transport.cell_mass at a few cells, made between advances.
+     *
+     * After the 1D quality step the router corrects a junction spill's species in its coupling
+     * cells to what the 1D booked for it (SurfaceRouter2D::applySpillQuality). Mass only: no
+     * volume, head or depth changes, so the cells need no pin and the active set and tier ladder
+     * stay valid.
+     *
+     * @param[in] cells Distinct valid zero-based surface cells whose host masses the caller first
+     * made current (ensureHostCells(kHostMass)) and then edited.
+     * @note Requires initialized retained model arrays and exclusive solver access. The default
+     * suits a backend whose host masses are current between advances; a backend with its own
+     * copy uploads every species row of each listed cell. Backend errors may propagate.
+     */
+    virtual void syncCellMasses(const std::vector<int>& cells) { (void)cells; }
 
     /// Cells per block of the mass-balance fold. SurfaceRouter2D::accumulateMassBalance forms each
     /// domain total as block partials summed in cell order and added in block order; a backend
@@ -178,7 +195,15 @@ public:
         kHostVelocity = 1u << 14, ///< face_vx, face_vy
         kHostSpanStart = 1u << 15, ///< old_volume, old_depth: the continuity span's start
         kHostSurface = 0xFF00u,
-        kHostAll = kLedgerAll | kHostSurface
+        /// The transport rows (plan R1.1): a device backend keeps the species masses and the
+        /// runoff volumes resident too. ensureHost pulls them whole, ensureHostCells gathers them
+        /// at the registered cells, a host writer of a whole array announces it with
+        /// ledgersChangedOnHost(kHostMass), and an edit at a pinned cell travels with
+        /// syncPinnedVolumes.
+        kHostMass = 1u << 16,   ///< transport.cell_mass, n_species rows of n_cells
+        kHostRunoff = 1u << 17, ///< transport.cell_runoff_vol, where the model sizes it
+        kHostTransport = kHostMass | kHostRunoff,
+        kHostAll = kLedgerAll | kHostSurface | kHostTransport
     };
 
     /// The router's ledgers a backend may hold on the device (bindLedgers). The router owns the

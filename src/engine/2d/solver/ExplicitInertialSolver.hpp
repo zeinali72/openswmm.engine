@@ -759,6 +759,9 @@ private:
     /// (eta, h, u, v) per cell, refreshed at every face pass, and the SSP-RK2
     /// stage buffers. Empty at order 1.
     bool second_order_ = false;
+    /// The order-2 step is the two-stage SSP-RK2 (ORDER2_TIME_SCHEME RK2). False at order 1 and
+    /// under HANCOCK, whose single stage runs through the first-order macro cycle.
+    bool rk2_ = false;
     bool rk_transport_stage_ = false;
     std::vector<double> rk_stage_mass_, rk_stage_volume_; // scratch beginning-state donor views
     /// gex_/gey_: eta gradients in [0, n), depth gradients in [n, 2*n).
@@ -789,6 +792,21 @@ private:
      * Does not change water/momentum inventories, receipts, mesh identity or clocks.
      */
     void computeLimitedGradientsSwe();
+    /**
+     * @brief ORDER2_TIME_SCHEME HANCOCK: each active cell's half-step increments of depth (and
+     * surface) and x/y velocity from its limited gradients, for the face and wall traces.
+     * @param[in] dt Finite positive step the faces integrate over, s.
+     * @details Primitive shallow-water rates with a fixed bed: h_t = -div(h u), u_t = -(u.grad)u
+     * - g grad(eta); the half-step velocity then takes semi-implicit friction over dt/2, the
+     * cell update's law. A lake at rest has zero rates. A thin cell (depth <= 10 * dry, whose
+     * gradients are zero) and a cell whose predicted depth is not above the dry depth keep zero
+     * increments (their traces stay at the step's start).
+     * @note Requires computeLimitedGradientsSwe() for the same state; writes disjoint cells.
+     */
+    void computeHancockPredictorSwe(double dt);
+    /// HANCOCK half-step increments per cell (depth = surface, x and y velocity); sized at
+    /// initialize only under HANCOCK.
+    std::vector<double> hk_dh_, hk_du_, hk_dv_;
     MomentumPhysics2D momentum_physics_;
     std::vector<int> wall_drag_slots_;
     double wall_drag_energy_ = 0; ///< Cumulative kinetic energy removed / rho (m5/s2).
@@ -853,6 +871,10 @@ private:
     std::vector<uint8_t> frontier_;
     bool front_breach_ = false;
     double h_on_front_ = 0.0; ///< activation depth of the last rebuild
+    /// FULL_SWE: true scans the range over all active cells at every face
+    /// firing; false while a macro cycle scans once per substep instead
+    /// (sweScanPerSubstep).
+    bool swe_scan_each_firing_ = true;
     /// DIFFUSIVE_WAVE: per-cell largest |surface slope| over its faces, from
     /// the last rebuild/refresh — the explicit diffusion step bound's slope.
     std::vector<double> dw_slope_;
@@ -898,6 +920,21 @@ private:
      * mode/material/geometry.
      */
     void fireFacesSwe(const std::vector<int>& faces, double dt_f, bool global_step);
+    /**
+     * @brief Refuse FULL_SWE water whose pressure or momentum exceeds the finite range, over
+     * every active cell.
+     * @throws std::runtime_error Naming the lowest failing position of active_cells_.
+     * @note Team scan past the compaction gate, serial below it; reads only.
+     */
+    void checkSweRange() const;
+    /**
+     * @brief Whether a macro cycle may scan the FULL_SWE range once per substep, before its
+     * first face firing, instead of at every face firing.
+     * @return True for FULL_SWE, first order, no momentum physics, groundwater, common source
+     * stage or channel ground: then no cell state the scan reads changes between a substep's
+     * face firings. False keeps the per-firing scan.
+     */
+    bool sweScanPerSubstep() const;
     /**
      * @brief Book an accepted interior face pass using DIFFUSIVE_WAVE regularized Manning
      * discharge and face conveyance.

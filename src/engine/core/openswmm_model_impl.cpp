@@ -1171,8 +1171,10 @@ const char* const kStandardOptionKeys[] = {
     "NODE_CONTINUITY",
     "FORCE_MAIN_EQUATION",
     "NORMAL_FLOW_LIMITED",
+    "XSECT_GEOMETRY",
     "INERTIAL_DAMPING",
     "ANDERSON_ACCEL",
+    "DW_BACKEND",
     "DPS_CELERITY",
     "DPS_ALPHA",
     "DPS_DECAY_TIME",
@@ -1511,6 +1513,8 @@ SWMM_ENGINE_API int swmm_options_get(SWMM_Engine engine, const char* key, char* 
             val = "NEITHER";
             break;
         }
+    } else if (k == "XSECT_GEOMETRY") {
+        val = (opt.xsect_geometry == openswmm::XsectGeometryMode::EXACT) ? "EXACT" : "LEGACY";
     } else if (k == "INERTIAL_DAMPING") {
         switch (opt.inertial_damping) {
         case 0:
@@ -1525,6 +1529,8 @@ SWMM_ENGINE_API int swmm_options_get(SWMM_Engine engine, const char* key, char* 
         }
     } else if (k == "ANDERSON_ACCEL")
         val = opt.anderson_accel ? "YES" : "NO";
+    else if (k == "DW_BACKEND")
+        val = openswmm::dwBackendToken(opt.dw_backend);
     else if (k == "DPS_CELERITY")
         val = fmt_full(opt.dps_target_celerity);
     else if (k == "DPS_ALPHA")
@@ -2147,6 +2153,34 @@ SWMM_ENGINE_API int swmm_options_set(SWMM_Engine engine, const char* key, const 
                 opt.normal_flow_ltd = 3;
             else
                 return SWMM_ERR_BADPARAM;
+        } else if (k == "XSECT_GEOMETRY") {
+            // The compiled sections this selects are built by the resolver when the
+            // model opens (or is finalized). Until it is initialized they can be
+            // rebuilt: on an opened model the circles are compiled or released at
+            // once, so the model runs exactly as a deck naming the new value. From
+            // initialize on, the batch groups and the solver hold the sections, so a
+            // change is refused rather than leaving the flag and the geometry
+            // disagreeing. Writing back the value already in force changes nothing
+            // and is accepted.
+            std::string vu(v);
+            for (auto& c : vu)
+                c = static_cast<char>(toupper(static_cast<unsigned char>(c)));
+            openswmm::XsectGeometryMode mode;
+            if (vu == "LEGACY")
+                mode = openswmm::XsectGeometryMode::LEGACY;
+            else if (vu == "EXACT")
+                mode = openswmm::XsectGeometryMode::EXACT;
+            else
+                return SWMM_ERR_BADPARAM;
+            auto& ctx = to_engine(engine)->context();
+            if (mode != opt.xsect_geometry) {
+                if (ctx.state == openswmm::EngineState::OPENED)
+                    openswmm::input::apply_xsect_geometry(ctx, mode);
+                else if (ctx.state != openswmm::EngineState::CREATED &&
+                         ctx.state != openswmm::EngineState::BUILDING)
+                    return SWMM_ERR_LIFECYCLE;
+            }
+            opt.xsect_geometry = mode;
         } else if (k == "INERTIAL_DAMPING") {
             std::string vu(v);
             for (auto& c : vu)
@@ -2303,6 +2337,9 @@ SWMM_ENGINE_API int swmm_options_set(SWMM_Engine engine, const char* key, const 
             else if (vu == "METAL")
                 opt.fv.backend = openswmm::fv::Backend::METAL;
             else
+                return SWMM_ERR_BADPARAM;
+        } else if (k == "DW_BACKEND") {
+            if (!openswmm::parseDwBackend(upper_copy(v), opt.dw_backend))
                 return SWMM_ERR_BADPARAM;
         }
 
@@ -2585,8 +2622,8 @@ SWMM_ENGINE_API int swmm_get_crs(SWMM_Engine engine, char* buf, int buflen) {
     CHECK_HANDLE(engine);
     if (!buf || buflen <= 0)
         return SWMM_ERR_BADPARAM;
-    // Prefer the [OPTIONS] value; fall back to the spatial frame, which is
-    // the only store a GeoPackage open fills (see swmm_spatial_set_crs).
+    // Prefer the [OPTIONS] value; fall back to the spatial frame. Every reader
+    // and setter fills both (see swmm_spatial_set_crs).
     const auto& ctx = to_engine(engine)->context();
     const auto& crs = !ctx.options.crs.empty() ? ctx.options.crs : ctx.spatial.crs;
     if (crs.empty())

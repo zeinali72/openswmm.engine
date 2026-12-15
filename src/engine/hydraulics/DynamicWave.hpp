@@ -45,12 +45,15 @@
 #define OPENSWMM_DYNAMIC_WAVE_HPP
 
 #include "XSectBatch.hpp"
+#include "dw/DwDeviceBinding.hpp"
+#include "dw/DwDeviceMarcher.hpp"
 #include "../core/Constants.hpp"
 #include "../core/SimulationOptions.hpp"
 #include "../data/NodeData.hpp"
 #include "../data/LinkData.hpp"
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <cstdio>
 #include <vector>
@@ -61,6 +64,8 @@ struct SimulationContext;
 class Router;
 
 namespace dynwave {
+
+class IDwDeviceMarcher;
 
 // ============================================================================
 // Constants — imported from global Constants.hpp
@@ -145,6 +150,10 @@ struct DWNodeArrays {
     std::vector<double> new_surf_area;
     std::vector<double> old_surf_area; ///< Surface area from last non-surcharged state
     std::vector<double> sumdqdh;
+    std::vector<double>
+        sumdqdh_cond; ///< Summed |dqdh| from dt-scaled conduits (EXPLICIT SLOT/DYNAMIC_SLOT/TPA)
+    std::vector<double>
+        sumdqdh_reg; ///< Summed |dqdh| from dt-independent links (EXPLICIT SLOT/DYNAMIC_SLOT/TPA)
     std::vector<double> dYdT;
     std::vector<double> conduit_loss; ///< Incident net conduit loss (cfs)
     std::vector<double> loss_factor;  ///< Affordable fraction of conduit loss
@@ -164,6 +173,8 @@ struct DWNodeArrays {
         new_surf_area.assign(n, 0.0);
         old_surf_area.assign(n, 0.0);
         sumdqdh.assign(n, 0.0);
+        sumdqdh_cond.assign(n, 0.0);
+        sumdqdh_reg.assign(n, 0.0);
         dYdT.assign(n, 0.0);
         conduit_loss.assign(n, 0.0);
         loss_factor.assign(n, 1.0);
@@ -239,6 +250,23 @@ public:
     void init(int n_nodes, int n_links, const XSectGroups& groups, const SimulationContext& ctx);
 
     /**
+     * @brief Book the slot storage of conduits that start above their crown.
+     *
+     * @details Under SLOT and DYNAMIC_SLOT a closed conduit whose end-node depths average above
+     *     its crown stores slot water from the first routing step on (refreshConduitAreas,
+     *     applyDPSGeometry). Seeds that same area into the solver's starting mid-area (the first
+     *     step's old area), the dynamic slot's accumulated area, and the conduit's volume in
+     *     @p ctx, so the continuity ledger opens with the water the routing books and a physical
+     *     chamber is not charged for it in its first step (issues #249, #250). Call after init()
+     *     and before the mass balance records the initial storage. Same as legacy flowrout.c
+     *     initLinks() with dwflow_getStoredArea().
+     *
+     * @param[in,out] ctx Context whose links.volume and links.old_volume are updated for the seeded
+     *     conduits; nothing else is written.
+     */
+    void seedSurchargedStart(SimulationContext& ctx);
+
+    /**
      * @brief Set the number of OpenMP threads for parallel loops.
      *
      * @details Called after init() when the thread count is finalized.
@@ -299,6 +327,21 @@ public:
      */
     void setLateralIterate(LateralIterateFunc fn) { lateral_iterate_fn_ = std::move(fn); }
 
+    /// Callback that reports submerged street-inlet conductance |dQ/dh| for pressure-step limiting.
+    using InletConductanceFunc =
+        std::function<void(SimulationContext&, const std::function<void(int, double)>&)>;
+
+    /**
+     * @brief Set the end-of-step submerged street-inlet conductance callback.
+     *
+     * Invoked once after the Picard loop under explicit SLOT/DYNAMIC_SLOT/TPA surcharge to fold
+     * submerged street-inlet head sensitivity into `sumdqdh_reg` for `getPressureStep()`.
+     * Matches legacy `inlet_addSubmergedConductance()`.
+     *
+     * @param[in] fn Callback, or an empty function to clear it.
+     */
+    void setInletConductance(InletConductanceFunc fn) { inlet_conductance_fn_ = std::move(fn); }
+
     /**
      * @brief Surface area a node update last used, floored at the MIN_SURFAREA option.
      *
@@ -308,7 +351,8 @@ public:
      * @param[in] node Valid node index.
      * @return Surface area in ft2.
      */
-    double nodeSurfArea(int node) const noexcept {
+    double nodeSurfArea(int node) const {
+        pullDeviceState(kDwPullPressure);
         const auto un = static_cast<std::size_t>(node);
         const double a = un < xnode_.new_surf_area.size() ? xnode_.new_surf_area[un] : 0.0;
         return std::max(a, min_surf_area_);
@@ -394,13 +438,127 @@ public:
     /// solveMomentumBatch can recompute dq6 per Picard iteration (Gap #14).
     double evap_rate = 0.0;
 
+    // ---- device Picard loop (dw/DwDeviceBinding.cpp) ----
+    /**
+     * @brief Say why the device Picard loop cannot run this model.
+     *
+     * The device path covers junctions and FREE, NORMAL or FIXED outfalls, conduits of CIRCULAR
+     * or RECT_CLOSED section with one barrel, SURCHARGE_METHOD EXTRAN or SLOT and EXPLICIT node
+     * continuity. Requires a completed init().
+     *
+     * @param[in] ctx The context init() was given.
+     * @return Empty when the model is in scope, else the first thing outside it, e.g.
+     *     "conduit C1 is not CIRCULAR or RECT_CLOSED".
+     */
+    std::string deviceScope(const SimulationContext& ctx) const;
+
+    /**
+     * @brief Bind a device marcher to this network and run every later Picard loop on it.
+     *
+     * Requires a completed init() and an empty deviceScope(). The marcher allocates its arrays
+     * now; the first execute() or getRoutingStep() uploads the static network and the whole
+     * state, and the state then stays on the device (DwDeviceMarcher.hpp). Exceptions from the
+     * marcher's bind() propagate, and the solver keeps the CPU loop.
+     *
+     * @param[in] marcher Plugin marcher; null detaches.
+     * @param[in] ctx The context init() was given.
+     */
+    void attachDeviceMarcher(std::shared_ptr<IDwDeviceMarcher> marcher,
+                             const SimulationContext& ctx);
+
+    /// True while a device marcher runs the Picard loop.
+    bool hasDeviceMarcher() const noexcept { return static_cast<bool>(device_.marcher); }
+
+    /**
+     * @brief Bring solver-only arrays back from the device marcher, if the host copy is older.
+     *
+     * While a marcher runs the steps, the public NodeData, LinkData and ConduitData arrays are
+     * current on the host after every step, but the solver's own arrays are current only on the
+     * device. Every reader of those arrays on the host calls this first. A no-op without a
+     * marcher, or when the host copy is already current.
+     *
+     * @param[in] groups kDwPull* bits (DwDeviceMarcher.hpp).
+     * @throws std::runtime_error When the marcher fails.
+     */
+    void pullDeviceState(unsigned groups) const;
+
+    /**
+     * @brief Mark the host's arrays as the latest: the next device call uploads all of them.
+     *
+     * Call after the host replaced the solver's or the context's routing state (a checkpoint
+     * restore). The host must hold every array the device reads: pull them first.
+     */
+    void invalidateDevice() noexcept { device_.current = false; }
+
 private:
-    friend class ::openswmm::Router; // explicit internal checkpoint fields only
+    friend class openswmm::Router; // explicit internal checkpoint fields only
     int n_nodes_ = 0;
     int n_links_ = 0;
     int n_conduits_ = 0;
     int num_threads_ = 1; ///< OpenMP thread count for parallel loops
     const XSectGroups* groups_ = nullptr;
+
+    // A writable host borrow must keep its changes on the next upload.
+    void prepareHostEdit() {
+        if (device_.current) {
+            pullDeviceState(kDwPullAll);
+            invalidateDevice();
+        }
+    }
+
+    mutable DwDeviceLink device_;      ///< the device marcher (dw/DwDeviceBinding.hpp)
+    DwDeviceOutfalls device_outfalls_; ///< outfall boundaries for the device path
+
+    /**
+     * @brief Point a step::Arrays at this solver's arrays and the context's.
+     *
+     * Valid only for a model in deviceScope(), where conduit c is link c and ConduitData row c.
+     *
+     * @param[in,out] ctx The context init() was given.
+     * @return Host pointers to the static network and the routing state.
+     */
+    step::Arrays deviceArrays(SimulationContext& ctx);
+
+    /// Sizes and the solver-only arrays of step::Arrays (the kDwPull* groups), for pull().
+    step::Arrays solverArrays();
+
+    /**
+     * @brief Check the run-time inputs the device loop does not cover, before a step.
+     *
+     * Forcings, 2D coupling and aquifer exchange can appear after init(). The first time one
+     * does, the marcher is detached, the run carries WARNING 112, and the CPU loop runs from that
+     * step on.
+     *
+     * @param[in,out] ctx Context of the step about to run.
+     * @return True when the device loop may run this step.
+     */
+    bool deviceStepAllowed(SimulationContext& ctx);
+
+    /**
+     * @brief Run the Picard loop of one routing step on the device marcher.
+     *
+     * @param[in,out] ctx Context of the step.
+     * @param[in] dt Routing step, s.
+     * @param[out] converged The last iteration's convergence.
+     * @return Picard iterations performed.
+     * @throws std::runtime_error When the marcher fails.
+     */
+    int executeOnDevice(SimulationContext& ctx, double dt, bool& converged);
+
+    /**
+     * @brief Search for the Courant step on the device marcher, in place of getRoutingStep's
+     *        link and node loops.
+     *
+     * @param[in,out] ctx Context of the step about to run.
+     * @param[in] fixed_step ROUTING_STEP, s.
+     * @param[in] courant_factor The COURANT factor applied to each link's step.
+     * @param[out] dt_min The smallest step below fixed_step, s; fixed_step if none.
+     * @param[out] min_link The link setting it, or -1.
+     * @param[out] min_node The node setting it, or -1.
+     * @throws std::runtime_error When the marcher fails.
+     */
+    void courantStepOnDevice(SimulationContext& ctx, double fixed_step, double courant_factor,
+                             double& dt_min, int& min_link, int& min_node);
 
     /// True if any conduit has a nonzero seepage rate (set once in init()).
     /// With zero evaporation this gates the bit-exact dead-work skip of
@@ -527,13 +685,16 @@ private:
     /// dy oscillation and the 99.74 % vs 73.27 % non-convergence gap.
     /// Set in `init()` from `ctx.options.min_surf_area`.
     double min_surf_area_ = constants::MIN_SURFAREA;
-    LateralIterateFunc lateral_iterate_fn_; ///< setLateralIterate()
+    LateralIterateFunc lateral_iterate_fn_;     ///< setLateralIterate()
+    InletConductanceFunc inlet_conductance_fn_; ///< setInletConductance()
 
     // Pre-allocated width-capping buffers (avoids thread_local per-call allocation)
     std::vector<double> wcap_d1_, wcap_d2_, wcap_dm_;
 
-    // Variable timestep state (matching legacy VariableStep in dynwave.c)
+    // Variable timestep state (matching legacy VariableStep / LastStep in dynwave.c)
     mutable double variable_step_ = 0.0;
+    double last_step_ = 0.0;        ///< Last routing time step executed (sec)
+    bool variable_step_on_ = false; ///< VARIABLE_STEP > 0 at init(); gates tracksPressureStep()
 
     // Per-node working state (SoA)
     DWNodeArrays xnode_;
@@ -1069,6 +1230,44 @@ private:
      */
     double getLinkStep(const SimulationContext& ctx, int link_idx) const;
 
+    /**
+     * @brief Heuristic local time-step limit for surcharged nodes under EXPLICIT SLOT /
+     *        DYNAMIC_SLOT / TPA surcharge.
+     *
+     * Covers non-outfall, non-physical-chamber nodes (`storage_area == 0`) with a crown
+     * (`y_crown > FUDGE`) at or above crown (plus TPA-latched sub-crown nodes) that the
+     * free-surface node CFL check skips or underestimates. Physical-chamber junctions
+     * (`storage_area > 0`) and `SEMI_IMPLICIT` continuity use an implicit denominator and are
+     * excluded. Enforces a fixed stiffness target `mu_target = 10.0` (`budget = 5.0 * area`),
+     * decoupled from `courant_factor`, using a two-branch shrinking/growing bound. Does not mutate
+     * solver or context state.
+     *
+     * @param[in] ctx Matching resolved context with current node depths and crown elevations.
+     * @param[in] t_min Critical time step found so far (sec).
+     * @param[in] courant_factor Dimensionless variable-step safety factor (> 0 enables variable step).
+     * @param[in,out] min_node Updated with the limiting node index when a tighter step is found.
+     * @return Critical time step (sec), at most t_min.
+     */
+    double getPressureStep(const SimulationContext& ctx, double t_min, double courant_factor,
+                           int& min_node) const;
+
+    /**
+     * @brief Reconstruct pressure-step tracking state after restoring a hydraulic checkpoint.
+     *
+     * Sets `last_step_` and rebuilds `sumdqdh_cond` / `sumdqdh_reg` from the restored link
+     * sensitivities, culvert inlet-control flags, any positive 2D/split coupling conductance
+     * residual in `xnode_.sumdqdh`, and submerged street-inlet conductance so resumed variable-step
+     * runs match uninterrupted runs.
+     * The interval is taken from the routing clock, so a restore that follows a
+     * `SKIP_STEADY_STATE` step, or a step shortened to a control-rule boundary, can
+     * select a different first variable step than the uninterrupted run.
+     *
+     * @param[in,out] ctx Matching restored simulation context (depths temporarily perturbed/restored
+     *                    if submerged street inlets are present).
+     * @param[in] last_step Previous completed routing interval in seconds (<= 0 at t = 0).
+     */
+    void rebuildPressureStepState(SimulationContext& ctx, double last_step) noexcept;
+
 public:
     /**
      * @brief Check whether the node head-sensitivity working array is nonempty.
@@ -1090,6 +1289,7 @@ public:
      * @return Reference to the flag; valid until reinitialization/reallocation or destruction.
      */
     uint8_t& nodeSurchargedFlag(int idx) {
+        prepareHostEdit();
         return xnode_.is_surcharged[static_cast<std::size_t>(idx)];
     }
 
@@ -1102,7 +1302,10 @@ public:
      * @return data() pointer to n_nodes entries in ft2; an empty vector pointer must not be
      *     dereferenced.
      */
-    double* nodeNewSurfAreaDataMut() { return xnode_.new_surf_area.data(); }
+    double* nodeNewSurfAreaDataMut() {
+        prepareHostEdit();
+        return xnode_.new_surf_area.data();
+    }
 
     /**
      * @brief Check whether a link holds its previous Picard flow/geometry this iteration.
@@ -1115,6 +1318,7 @@ public:
      * @return True for a nonzero initialized bypass flag, otherwise false.
      */
     bool isBypassed(int j) const {
+        pullDeviceState(kDwPullRest);
         const auto uj = static_cast<std::size_t>(j);
         return uj < bypassed_.size() && bypassed_[uj] != 0;
     }
@@ -1128,7 +1332,40 @@ public:
      * @param[in] n Valid nonnegative initialized node index, unchecked.
      * @return Reference to the current sumdqdh entry in ft2/s.
      */
-    double& nodeSumDqdh(int n) { return xnode_.sumdqdh[static_cast<std::size_t>(n)]; }
+    double& nodeSumDqdh(int n) {
+        prepareHostEdit();
+        return xnode_.sumdqdh[static_cast<std::size_t>(n)];
+    }
+
+    /**
+     * @brief Whether the solver tracks dt-scaled/unscaled dqdh for the explicit pressure-step bound.
+     *
+     * Active only with a variable routing step (VARIABLE_STEP > 0, read at init()) under
+     * `NodeContinuity::EXPLICIT` with `SurchargeMethod::SLOT`, `SurchargeMethod::DYNAMIC_SLOT`, or
+     * `SurchargeMethod::TPA`. A fixed step never consults getPressureStep(), so the tracking and
+     * the street-inlet conductance probe are skipped. `SEMI_IMPLICIT` uses an implicit node
+     * continuity denominator and `EXTRAN` uses zero-storage Newton updates above crown.
+     *
+     * @return True when explicit pressure-step tracking and limiting are enabled.
+     */
+    bool tracksPressureStep() const noexcept {
+        return variable_step_on_ && node_continuity == NodeContinuity::EXPLICIT &&
+               (surcharge_method == SurchargeMethod::SLOT ||
+                surcharge_method == SurchargeMethod::DYNAMIC_SLOT ||
+                surcharge_method == SurchargeMethod::TPA);
+    }
+
+    /**
+     * @brief Borrow mutable node dt-independent flow/head sensitivity accumulation.
+     *
+     * Used by the non-conduit structure and 2D-coupling callbacks when `tracksPressureStep()` is
+     * true to track dt-independent regulator/pump/dummy-link/2D sensitivities separately from
+     * conduit dqdh.
+     *
+     * @param[in] n Valid nonnegative initialized node index, unchecked.
+     * @return Reference to the current sumdqdh_reg entry in ft2/s.
+     */
+    double& nodeSumDqdhReg(int n) { return xnode_.sumdqdh_reg[static_cast<std::size_t>(n)]; }
 
     /**
      * @brief Apply the private continuity update directly for a test fixture.
@@ -1182,6 +1419,7 @@ public:
     const std::vector<uint8_t>& aaSkipFlags() const { return aa_skip_; }
 
     /// Read-only access to DPS per-conduit state arrays (for tests/diagnostics).
+    // DYNAMIC_SLOT is outside deviceScope. DPS arrays always belong to the host.
     const DPSLinkArrays& dpsState() const { return dps_; }
     /// Read-only access to DPS configuration (for tests/diagnostics).
     const DPSConfig& dpsConfig() const { return dps_config_; }

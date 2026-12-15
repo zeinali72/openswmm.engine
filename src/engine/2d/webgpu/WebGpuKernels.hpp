@@ -274,10 +274,10 @@ struct Params {
     std::uint32_t nwd, nwd_groups, off_wd_idx, off_wd_g;
     /// Transport rows (ns of them; none when ns is 0): the faceS regions of kSp* below, the
     /// kSpFlag* bits, the temperature and age rows (kSpNoRow when absent) and the ledger fold's
-    /// workgroup count.
+    /// workgroup count. cellU + off_led: the round's applied-ledger list (ledgerList).
     std::uint32_t off_walld, off_sp, ns, sp_flags;
     std::uint32_t temp_row, age_row, off_sp_b, off_sp_c;
-    std::uint32_t off_sp_acc, off_sp_in, sp_groups, sp_pad;
+    std::uint32_t off_sp_acc, off_sp_in, sp_groups, off_led;
 };
 static_assert(sizeof(Params) == 272, "Params must match the WGSL uniform");
 
@@ -303,8 +303,9 @@ struct Ctl {
     /// cosine and sine, the drag interval, the mixing step, Cs, the background viscosity and the
     /// mixing-length coefficient.
     float ph_cos, ph_sin, ph_seconds, ph_dt, ph_cs, ph_bg, ph_dc, ph_pad2;
-    /// Transport rows: dispersion limiter binds since the host last reset the count.
-    std::uint32_t sp_binds, sp_pad;
+    /// Transport rows: dispersion limiter binds since the host last reset the count. The entries
+    /// ledgerList wrote this round (the host clears it before the round).
+    std::uint32_t sp_binds, led_n;
 };
 static_assert(sizeof(Ctl) == 288, "Ctl must match the WGSL storage struct");
 
@@ -356,7 +357,7 @@ inline constexpr std::uint32_t kChainRounds = 16;
 inline constexpr std::uint32_t kSpFlagCsrc = 1u, kSpFlagRunoff = 2u, kSpFlagNodeConc = 4u;
 inline constexpr std::uint32_t kSpNoRow = 0xffffffffu;
 inline constexpr std::uint32_t kSpLedgers = 4;
-/// Ctl::mode values.
+/// Ctl::mode values (inside a batch the device also uses 3, paused: see planCycle).
 inline constexpr std::uint32_t kModeMarch = 0u, kModeTail = 1u, kModeLanded = 2u;
 
 inline constexpr const char* kSurfaceWgsl = R"WGSL(
@@ -377,7 +378,7 @@ struct Params {
   nwd: u32, nwdGroups: u32, offWdIdx: u32, offWdG: u32,
   offWalld: u32, offSp: u32, ns: u32, spFlags: u32,
   tempRow: u32, ageRow: u32, offSpB: u32, offSpC: u32,
-  offSpAcc: u32, offSpIn: u32, spGroups: u32, spPad: u32,
+  offSpAcc: u32, offSpIn: u32, spGroups: u32, offLed: u32,
 };
 // mode: 0 marching, 1 equal-substep tail, 2 landed. The clock (thi integer seconds, tlo the
 // fraction) and the lazy-source sync time are relative to the start of the advance.
@@ -396,7 +397,7 @@ struct Ctl {
   phStableBits: atomic<u32>, phRateBits: atomic<u32>, phBad: atomic<u32>,
   phEnergy: f32, phPad: f32,
   phCos: f32, phSin: f32, phSeconds: f32, phDt: f32, phCs: f32, phBg: f32, phDc: f32, phPad2: f32,
-  spBinds: atomic<u32>, spPad: u32,
+  spBinds: atomic<u32>, ledN: atomic<u32>,
 };
 @group(0) @binding(0) var<uniform> P: Params;
 @group(0) @binding(1) var<storage, read_write> C: Ctl;
@@ -962,24 +963,34 @@ fn resetCounts() {
     atomicStore(&C.facesTier[k], 0u);
   }
 }
-fn planCycle() {
+// The host records the rebuild chain only on the cycles it expects to rebuild, and says so for
+// the next cycle through the selector of plan and advanceClock (S.y 5: no chain recorded). A
+// rebuild due on a cycle without the chain (a FRONT_REBUILD breach) pauses the march (mode 3,
+// where every kernel is idle) until a cycle with the chain, in this batch or the next round:
+// the same rebuild on the same state, so the schedule does not change.
+fn planCycle(chain: bool) {
   C.doFire = 0u;
   C.doRebuild = 0u;
   C.doLazy = 0u;
-  if (C.mode == 2u) { return; }
+  if (C.mode == 3u && chain) { C.mode = 0u; }
+  if (C.mode >= 2u) { return; }
   atomicStore(&C.dtMinBits, 0x7f800000u);
   // Every kRebuildEvery cycles, or once a wetting front reached the halo's outer ring.
   let breach = (P.flags & FLAG_FRONT) != 0u && atomicLoad(&C.breach) != 0u && C.cycles > 0u;
   if (C.mode == 0u && (C.cycles >= P.rebuildEvery || breach)) {
+    if (!chain) { C.mode = 3u; return; }
     C.doRebuild = 1u;
     C.doLazy = 1u;
     resetCounts();
   }
 }
 @compute @workgroup_size(1)
-fn plan() { planCycle(); }
+fn plan() { planCycle(S.y != 5u); }
 // End of the advance, recorded after the cycles of every batch: runs only once the march has
-// landed. Settle always; rebuild when due, else apply the lazy sources; then publish.
+// landed. Settle always; rebuild when due, else apply the lazy sources; then publish. The host
+// records the rebuild chain here only when it expects the finish to rebuild, and says so through
+// the selector (S.y 5: only sync recorded); a rebuild due anyway moves the finish to the next
+// round, which records the chain, so it runs on the same state.
 @compute @workgroup_size(1)
 fn finishPlan() {
   C.doFire = 0u;
@@ -987,6 +998,7 @@ fn finishPlan() {
   C.doLazy = 0u;
   C.finishing = select(0u, 1u, C.mode == 2u && C.finished == 0u);
   if (C.finishing == 0u) { return; }
+  if (S.y == 5u && C.cycles >= P.rebuildEvery) { C.finishing = 0u; return; }
   C.doRebuild = select(0u, 1u, C.cycles >= P.rebuildEvery);
   C.doLazy = 1u;
   atomicStore(&C.dtMinBits, 0x7f800000u);
@@ -1183,7 +1195,7 @@ fn adoptRebuild() {
 }
 @compute @workgroup_size(1)
 fn control() {
-  if (C.mode == 2u) { return; }
+  if (C.mode >= 2u) { return; }
   if (C.doRebuild == 1u) {
     adoptRebuild();
   } else if (C.mode == 0u) {
@@ -2081,6 +2093,49 @@ fn gradients(@builtin(global_invocation_id) id: vec3<u32>) {
       lo[m] = min(lo[m], wj[m]); hw[m] = max(hw[m], wj[m]);
     }
   }
+  // A shoreline cell with two wet neighbors borrows their wet, sill-connected neighbors so its
+  // plane is a least-squares fit, not an exact interpolant whose connected face values take
+  // negative weights (#228 emerged bump; == serial). ring1 still drives the positivity scaling.
+  let ring1 = count;
+  let nvc = select(3u, 4u, isQuad(i));
+  if (shore && count >= 1u && count < nvc) {
+    var seen: array<u32, 16>; var nseen = 0u;
+    for (var p = begin; p < rowEnd(i); p = p + 1u) {
+      if ((connected & (1u << (p - begin))) == 0u) { continue; }
+      let e = rowCode(p) & 0x7fffffffu;
+      var j = cL(e); var dref = -fg(10u, e);
+      if (j == i) { j = cR(e); dref = fg(10u, e); }
+      let hj = cf(2u, j);
+      let ej = (cf(1u, j) - cf(1u, i)) + dref;
+      for (var q = rowBegin(j); q < rowEnd(j) && nseen < 16u; q = q + 1u) {
+        let e2 = rowCode(q) & 0x7fffffffu;
+        var k = cL(e2); var dref2 = -fg(10u, e2);
+        if (k == j) { k = cR(e2); dref2 = fg(10u, e2); }
+        var skip = (k == i);
+        for (var r = begin; r < rowEnd(i) && !skip; r = r + 1u) {
+          let e3 = rowCode(r) & 0x7fffffffu;
+          skip = (select(cL(e3), cR(e3), cL(e3) == i) == k);
+        }
+        for (var r = 0u; r < nseen && !skip; r = r + 1u) { skip = (seen[r] == k); }
+        if (skip) { continue; }
+        let hk = cf(2u, k);
+        let ek = (cf(1u, k) - cf(1u, i)) + dref + dref2;
+        let sill = max(ej - hj, ek - hk);
+        if (hk <= P.dry || cu(8u, k) == 0u || ej - sill <= P.dry || ek - sill <= P.dry) { continue; }
+        seen[nseen] = k; nseen = nseen + 1u;
+        let dx = cg(2u, k) - cg(2u, i); let dy = cg(3u, k) - cg(3u, i);
+        let wt = 1.0 / (dx * dx + dy * dy);
+        xx = xx + wt * dx * dx; xy = xy + wt * dx * dy; yy = yy + wt * dy * dy;
+        let wk = array<f32, 4>(ek, cf(3u, k) / hk, cf(4u, k) / hk, hk);
+        for (var m = 0u; m < 4u; m = m + 1u) {
+          bx[m] = bx[m] + wt * dx * (wk[m] - wi[m]);
+          by[m] = by[m] + wt * dy * (wk[m] - wi[m]);
+          lo[m] = min(lo[m], wk[m]); hw[m] = max(hw[m], wk[m]);
+        }
+        count = count + 1u;
+      }
+    }
+  }
   if (count < 2u) { return; }
   let det = xx * yy - xy * xy;
   if (det <= 1.0e-2 * (xx + yy) * (xx + yy)) { return; } // shoreline conditioning bound
@@ -2098,7 +2153,6 @@ fn gradients(@builtin(global_invocation_id) id: vec3<u32>) {
       phi[m] = min(phi[m], bj(wi[m], wi[m] + gx[m] * ax + gy[m] * ay, lo[m], hw[m]));
     }
   }
-  let nvc = select(3u, 4u, isQuad(i));
   if (!shore) {
     for (var k = 0u; k < nvc; k = k + 1u) {
       let v = idx[P.offCellV + 4u * i + k];
@@ -2108,7 +2162,7 @@ fn gradients(@builtin(global_invocation_id) id: vec3<u32>) {
       phi[2] = min(phi[2], bj(wi[2], wi[2] + gx[2] * ax + gy[2] * ay, min(vb(v, 2u), wi[2]), max(wi[2], vb(v, 3u))));
     }
   }
-  if (count < nvc) {
+  if (ring1 < nvc) {
     var positive = 1.0;
     for (var k = 0u; k < nvc; k = k + 1u) {
       let k2 = (k + 1u) % nvc;
@@ -2454,7 +2508,8 @@ fn phWaveCfl(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 @compute @workgroup_size(1)
 fn advanceClock() {
-  if (C.doFire == 0u) { planCycle(); return; }
+  let chain = S.y != 5u;
+  if (C.doFire == 0u) { planCycle(chain); return; }
   if (C.mode == 0u) {
     clockAdd(C.dt0 * f32(P.nsub));
     C.steps = C.steps + P.nsub * select(1u, 2u, order2()); // an RK2 step counts two
@@ -2476,7 +2531,7 @@ fn advanceClock() {
       clockAdd(C.dtTail * f32(fired));
     }
   }
-  planCycle();
+  planCycle(chain);
 }
 
 // ---- initialization, conveyance changes, publication ------------------------
@@ -2515,16 +2570,18 @@ fn publishFlux(@builtin(global_invocation_id) id: vec3<u32>) {
   }
   faceS[P.ne + e] = qp * fg(0u, e) * fg(8u, e);
 }
-// Transport rows, every round: fold each per-cell ledger row over 256 cells (a fixed tree, so a
-// total does not depend on the dispatch) into one partial the host sums in group order, and
-// clear the cells' slots.
+// Transport rows, in the round that lands (recorded in every round): fold each per-cell ledger
+// row over 256 cells (a fixed tree, so a total does not depend on the dispatch) into one partial
+// the host sums in group order, and clear the cells' slots. The cells' f32 rows accumulate over
+// the whole advance, so the totals do not depend on how the advance split into rounds.
 @compute @workgroup_size(WG)
 fn spFold(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>,
           @builtin(workgroup_id) wid: vec3<u32>) {
   let i = id.x;
+  let landing = C.finishing != 0u;
   for (var r = 0u; r < 4u * P.ns; r = r + 1u) {
     var v = 0.0;
-    if (i < P.nc) {
+    if (i < P.nc && landing) {
       let at = P.offSpC + r * P.nc + i;
       v = faceS[at];
       faceS[at] = 0.0;
@@ -2535,7 +2592,61 @@ fn spFold(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocatio
       if (lid.x < stride) { phShared[lid.x] = phShared[lid.x] + phShared[lid.x + stride]; }
       workgroupBarrier();
     }
-    if (lid.x == 0u) { faceS[P.offSpB + r * P.spGroups + wid.x] = phShared[0]; }
+    if (lid.x == 0u && landing) { faceS[P.offSpB + r * P.spGroups + wid.x] = phShared[0]; }
+    workgroupBarrier();
+  }
+}
+// The round's applied ledgers as a list, in place of reading every cell's: each cell with
+// nonzero infiltration or coupling units becomes five words at cellU + offLed + 6 G (G the
+// workgroup count): the cell, its infiltration (lo, hi) and its coupling (lo, hi), in no set
+// order (the host adds each cell's own units). Each workgroup also writes the 64-bit sums of its
+// cells' infiltration, evaporation and coupling to cellU + offLed + 6 wid, and every cell's
+// ledgers are drained, as the dense copy and clear did.
+var<workgroup> ledShared: array<vec2<u32>, 256>;
+var<workgroup> ledCount: atomic<u32>;
+var<workgroup> ledBase: u32;
+@compute @workgroup_size(WG)
+fn ledgerList(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>,
+              @builtin(workgroup_id) wid: vec3<u32>) {
+  let i = id.x;
+  var inf = vec2<u32>(0u, 0u);
+  var ev = vec2<u32>(0u, 0u);
+  var cp = vec2<u32>(0u, 0u);
+  if (i < P.nc) {
+    inf = vec2<u32>(cu(2u, i), cu(3u, i));
+    ev = vec2<u32>(cu(4u, i), cu(5u, i));
+    cp = vec2<u32>(cu(6u, i), cu(7u, i));
+    for (var f = 2u; f < 8u; f = f + 1u) { setCu(f, i, 0u); }
+  }
+  if (lid.x == 0u) { atomicStore(&ledCount, 0u); }
+  workgroupBarrier();
+  let listed = !(isZero64(inf) && isZero64(cp));
+  var slot = 0u;
+  if (listed) { slot = atomicAdd(&ledCount, 1u); }
+  workgroupBarrier();
+  if (lid.x == 0u) { ledBase = atomicAdd(&C.ledN, atomicLoad(&ledCount)); }
+  workgroupBarrier();
+  if (listed) {
+    let at = P.offLed + 6u * ((P.nc + WG - 1u) / WG) + 5u * (ledBase + slot);
+    cellU[at] = i;
+    cellU[at + 1u] = inf.x;
+    cellU[at + 2u] = inf.y;
+    cellU[at + 3u] = cp.x;
+    cellU[at + 4u] = cp.y;
+  }
+  for (var k = 0u; k < 3u; k = k + 1u) {
+    var v = inf;
+    if (k == 1u) { v = ev; } else if (k == 2u) { v = cp; }
+    ledShared[lid.x] = v;
+    workgroupBarrier();
+    for (var stride = 128u; stride > 0u; stride = stride >> 1u) {
+      if (lid.x < stride) { ledShared[lid.x] = add64(ledShared[lid.x], ledShared[lid.x + stride]); }
+      workgroupBarrier();
+    }
+    if (lid.x == 0u) {
+      cellU[P.offLed + 6u * wid.x + 2u * k] = ledShared[0].x;
+      cellU[P.offLed + 6u * wid.x + 2u * k + 1u] = ledShared[0].y;
+    }
     workgroupBarrier();
   }
 }

@@ -1133,7 +1133,8 @@ double InletSolver::captureFlow(SimulationContext& ctx, int ii, double dt, bool 
     const XSectParams* xsp = nullptr;
     if (up >= 0 && (d.type == static_cast<int>(InletType::DROP_GRATE) ||
                     d.type == static_cast<int>(InletType::DROP_CURB))) {
-        xs = link::buildXSectParams(links, static_cast<std::size_t>(up), &ctx.transect_tables);
+        xs = link::buildXSectParams(links, static_cast<std::size_t>(up), &ctx.transect_tables,
+                                    &ctx.cheb_sections);
         xsp = &xs;
     }
     Geom g = geomOf(ctx, ii, xsp);
@@ -1266,6 +1267,58 @@ void InletSolver::iterateSubmerged(SimulationContext& ctx, double dt,
         nodes.lat_flow[uc] += soa_.flow_capture[ui] - soa_.backflow[ui];
         bookVolumeStats(ii, remaining, 1.0);
         soa_.step_net_vol[ui] += (soa_.flow_capture[ui] - soa_.backflow[ui]) * remaining;
+    }
+}
+
+void InletSolver::addSubmergedConductance(SimulationContext& ctx,
+                                          const std::function<void(int, double)>& add_conductance) {
+    if (soa_.count <= 0 || !add_conductance)
+        return;
+    constexpr double kEps = 0.01;
+    constexpr double kUnrelaxedWeight = 3.0;
+    auto& nodes = ctx.nodes;
+    const int nn = ctx.n_nodes();
+    for (int ii = soa_.count - 1; ii >= 0; --ii) {
+        const auto ui = static_cast<std::size_t>(ii);
+        const int host = soa_.bypass_node[ui];
+        const int capture = soa_.node_idx[ui];
+        if (host < 0 || host >= nn || capture < 0 || capture >= nn)
+            continue;
+        const auto uh = static_cast<std::size_t>(host);
+        const auto uc = static_cast<std::size_t>(capture);
+        const double z_street = nodes.invert_elev[uh];
+        const double saved_depth = nodes.depth[uc];
+        const double h2 = nodes.invert_elev[uc] + saved_depth;
+        if (h2 < z_street)
+            continue;
+
+        const int saved_nsides = nsides_prev_;
+        const double saved_q_approach = soa_.q_approach[ui];
+        const std::function<double(int)> no_area;
+        bool submerged = false;
+        double g = 0.0;
+        if (h2 - z_street >= kEps) {
+            nodes.depth[uc] = saved_depth + kEps;
+            const double q_hi = captureFlow(ctx, ii, 1.0, true, no_area, submerged);
+            nsides_prev_ = saved_nsides;
+            nodes.depth[uc] = saved_depth - kEps;
+            const double q_lo = captureFlow(ctx, ii, 1.0, true, no_area, submerged);
+            g = std::fabs(q_hi - q_lo) / (2.0 * kEps);
+        } else {
+            const double q_lo = captureFlow(ctx, ii, 1.0, true, no_area, submerged);
+            nsides_prev_ = saved_nsides;
+            nodes.depth[uc] = saved_depth + kEps;
+            const double q_hi = captureFlow(ctx, ii, 1.0, true, no_area, submerged);
+            g = std::fabs(q_hi - q_lo) / kEps;
+        }
+        nodes.depth[uc] = saved_depth;
+        nsides_prev_ = saved_nsides;
+        soa_.q_approach[ui] = saved_q_approach;
+        if (g > 0.0) {
+            const double g_eff = kUnrelaxedWeight * g;
+            add_conductance(host, g_eff);
+            add_conductance(capture, g_eff);
+        }
     }
 }
 

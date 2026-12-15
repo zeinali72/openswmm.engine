@@ -45,6 +45,7 @@
 #include "Constants.hpp"
 #include "FilePathPair.hpp"
 #include <string>
+#include <string_view>
 #include <vector>
 #include <unordered_map>
 
@@ -155,9 +156,11 @@ enum class RunoffOdeSolver : int {
  *    same depths as EXPLICIT. It also changes three regulator laws that
  *    keep the iteration from converging (HydStructures.cpp,
  *    SI_SMOOTH_HEAD): submerged orifices and weirs run linearly below a
- *    0.05 ft head difference and report the submergence factor's slope,
- *    a bottom orifice under tailwater is corrected for submergence once,
- *    and outlets ramp linearly below a 0.05 ft head.
+ *    0.05 ft head difference (a side orifice: at most half its opening;
+ *    a bottom orifice: its weir regime, which already ends at zero) and
+ *    report the submergence factor's slope, a bottom orifice under
+ *    tailwater is corrected for submergence once, and outlets ramp
+ *    linearly below a 0.05 ft head.
  *
  * Specified in [OPTIONS] as:
  * @code
@@ -169,6 +172,37 @@ enum class NodeContinuity : int {
     EXPLICIT = 0,     ///< Classic explicit two-branch (default)
     SEMI_IMPLICIT = 1 ///< Unified semi-implicit formulation
 };
+
+/**
+ * @brief Cross-section geometry backend (`[OPTIONS] XSECT_GEOMETRY`).
+ *
+ * @details Maintainer decision, 2026-08-19 (see project history): ship
+ *          alpha-gated, default LEGACY.
+ *  - LEGACY: every shape (built-in and POLYGON) evaluates through the
+ *    EPA-parity 51-point tables / closed-form formulas it always has.
+ *    `test_xsect_kernels_parity` runs in this mode — existing models see no
+ *    change.
+ *  - EXACT: CIRCULAR and FORCE_MAIN conduits are compiled to a true circle
+ *    and evaluated through the piecewise-Chebyshev path (chebAll), and their
+ *    full area, hydraulic radius and section factor come from that circle.
+ *    POLYGON sections are compiled in either mode. The other tabulated shapes
+ *    (EGG, HORSESHOE, GOTHIC, CATENARY, SEMIELLIPTICAL, BASKETHANDLE,
+ *    SEMICIRCULAR, ARCH, the ellipses) stay on their LEGACY tables: rebuilt
+ *    from EPA's width tables they come out 2-8 % smaller than their catalog
+ *    sizes (see PostParseResolver and docs/dev/cheb_section.md). Shapes with
+ *    closed-form legacy geometry are left alone. Parity with EPA SWMM 5 is
+ *    INTENTIONALLY broken for the compiled circles at the ~1e-3-and-below
+ *    level documented in the design notes — the new numbers are more
+ *    accurate, not bit-identical. Alpha / experimental: no committed second
+ *    regression baseline yet.
+ *
+ * Specified in [OPTIONS] as:
+ * @code
+ * XSECT_GEOMETRY  LEGACY  ;; default
+ * XSECT_GEOMETRY  EXACT
+ * @endcode
+ */
+enum class XsectGeometryMode : int { LEGACY = 0, EXACT = 1 };
 
 // ============================================================================
 // SimulationOptions struct
@@ -517,6 +551,9 @@ struct SimulationOptions {
     /** @brief Node continuity formulation for depth update. Default: EXPLICIT (legacy). */
     NodeContinuity node_continuity = NodeContinuity::EXPLICIT;
 
+    /** @brief Cross-section geometry backend. Default: LEGACY (EPA parity). */
+    XsectGeometryMode xsect_geometry = XsectGeometryMode::LEGACY;
+
     /** @brief Virtual-junction momentum treatment. Always 0 (BASIC).
      *  @details BASIC applies zero storage, the shared junction sigma and
      *           cross-junction upwinding of area/hydraulic radius; it
@@ -545,6 +582,18 @@ struct SimulationOptions {
      *  @endcode
      */
     bool anderson_accel = false;
+
+    /** @brief Where FLOW_ROUTING DYNWAVE runs ([OPTIONS] DW_BACKEND).
+     *  @details The FV_BACKEND tokens without METAL. CPU and AUTO run the CPU solver. OMP and
+     *           CUDA run the Picard loop on a compatible Kokkos plugin. HIP and SYCL are
+     *           reserved. Unavailable backends and unsupported models use the CPU with a warning
+     *           saying why. The OPENSWMM_DW_BACKEND environment variable overrides the key at
+     *           run time.
+     *  @code
+     *  DW_BACKEND  AUTO   ;; CPU / AUTO (default) / OMP / CUDA / HIP / SYCL
+     *  @endcode
+     */
+    fv::Backend dw_backend = fv::Backend::AUTO;
 
     /** @brief Normal flow limitation: 0=SLOPE, 1=FROUDE, 2=BOTH, 3=NEITHER.
      *  @see Legacy: NormalFlowLtd */
@@ -877,6 +926,46 @@ struct SimulationOptions {
                1000.0;
     }
 };
+
+/**
+ * @brief The [OPTIONS] token of a DW_BACKEND value.
+ *
+ * @param[in] b Backend; METAL, which DW_BACKEND does not accept, reads as AUTO.
+ * @return Upper-case token: CPU, AUTO, OMP, CUDA, HIP or SYCL.
+ */
+inline const char* dwBackendToken(fv::Backend b) {
+    switch (b) {
+    case fv::Backend::CPU:
+        return "CPU";
+    case fv::Backend::OMP:
+        return "OMP";
+    case fv::Backend::CUDA:
+        return "CUDA";
+    case fv::Backend::HIP:
+        return "HIP";
+    case fv::Backend::SYCL:
+        return "SYCL";
+    default:
+        return "AUTO";
+    }
+}
+
+/**
+ * @brief Read a DW_BACKEND token.
+ *
+ * @param[in] token Token, already in upper case.
+ * @param[out] b Set when @p token is CPU, AUTO, OMP, CUDA, HIP or SYCL; unchanged otherwise.
+ * @return False for any other token, METAL included.
+ */
+inline bool parseDwBackend(std::string_view token, fv::Backend& b) {
+    for (fv::Backend v : {fv::Backend::CPU, fv::Backend::AUTO, fv::Backend::OMP, fv::Backend::CUDA,
+                          fv::Backend::HIP, fv::Backend::SYCL})
+        if (token == dwBackendToken(v)) {
+            b = v;
+            return true;
+        }
+    return false;
+}
 
 } /* namespace openswmm */
 

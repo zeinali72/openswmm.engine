@@ -33,7 +33,9 @@
 #include "fv/NetworkSolverFactory.hpp"
 #include "../core/Constants.hpp"
 #include "../core/ErrorCodes.hpp"
+#include "../core/FileIO.hpp"
 #include "../core/PerfTimers.hpp"
+#include "../core/ProcessPerf.hpp"
 #include "../core/ThreadInfo.hpp"
 #include "../core/UnitConversion.hpp"
 #include "Outfall.hpp"
@@ -49,10 +51,12 @@
 #include "../hydrology/LidNode.hpp"
 
 #include <cmath>
+#include <cctype>
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <fstream>
 #include <iomanip>
 
@@ -80,6 +84,9 @@ namespace openswmm {
 static XSectParams buildXSP(const SimulationContext& ctx, std::size_t uk) {
     const LinkData& links = ctx.links;
     XSectParams xs{};
+    // link::translateShape is the canonical LinkData-enum -> batch-enum
+    // translation (Link.cpp) — POLYGON=26 was appended to both enums at the
+    // same numeric value, breaking the flat +1 offset.
     auto ls = links.xsect_shape[uk];
     xs.type = link::translateShape(ls);
     xs.y_full = links.xsect_y_full[uk];
@@ -109,6 +116,12 @@ static XSectParams buildXSP(const SimulationContext& ctx, std::size_t uk) {
             xs.area_lut = &td.area_lut;
             xs.transect_tbl_size = transect::N_TRANSECT_TBL;
         }
+    }
+
+    {
+        const int ci = links.xsect_cheb_idx[uk];
+        if (ci >= 0 && static_cast<std::size_t>(ci) < ctx.cheb_sections.size())
+            xs.cheb = &ctx.cheb_sections[static_cast<std::size_t>(ci)];
     }
     return xs;
 }
@@ -247,7 +260,8 @@ void applyConduitLengthening(SimulationContext& ctx, RouteModel model) {
                 // xsect_isOpen is Amax == 1 (POWERFUNC, IRREGULAR and STREET
                 // included), and W(yFull) is wMax for every open shape — a
                 // transect's wMax IS its top-of-table width (transect.c:299).
-                if (xsect::isOpen(ctx.links.xsect_batch_shape[uj])) {
+                // A POLYGON channel is open by its compiled boundary.
+                if (link::isOpenSection(ctx.links, uj, ctx.cheb_sections)) {
                     double wFull = ctx.links.xsect_w_max[uj];
                     if (wFull > 0.0)
                         yFull = aFull / wFull;
@@ -326,89 +340,22 @@ void applyConduitLengthening(SimulationContext& ctx, RouteModel model) {
 // Init
 // ============================================================================
 
-void Router::init(SimulationContext& ctx, RouteModel model) {
-    checkpoint_context_ = nullptr;
-    checkpoint_owned_session_ = false;
-    checkpoint_model_.clear();
-    checkpoint_time_ = checkpoint_step_end_ = 0.0;
-    checkpoint_ready_ = checkpoint_prepared_ = checkpoint_step_finished_ = false;
-    model_ = model;
+namespace {
 
-    int n_links = ctx.n_links();
-    int n_nodes = ctx.n_nodes();
-
-    // Build XSectParams array from ctx.links SoA fields
-    // NOTE: LinkData::XsectShape and XSectBatch::XSectShape have different
-    //       orderings. LinkData follows legacy enums.h (CIRCULAR=0), while
-    //       XSectBatch prepends DUMMY=0 and reorders some shapes.
-    //       Use explicit mapping to avoid misalignment.
-    auto translateShape = [](XsectShape link_shape) -> int {
-        switch (link_shape) {
-        case XsectShape::CIRCULAR:
-            return static_cast<int>(XSectShape::CIRCULAR);
-        case XsectShape::FILLED_CIRCULAR:
-            return static_cast<int>(XSectShape::FILLED_CIRCULAR);
-        case XsectShape::RECT_CLOSED:
-            return static_cast<int>(XSectShape::RECT_CLOSED);
-        case XsectShape::RECT_OPEN:
-            return static_cast<int>(XSectShape::RECT_OPEN);
-        case XsectShape::TRAPEZOIDAL:
-            return static_cast<int>(XSectShape::TRAPEZOIDAL);
-        case XsectShape::TRIANGULAR:
-            return static_cast<int>(XSectShape::TRIANGULAR);
-        case XsectShape::PARABOLIC:
-            return static_cast<int>(XSectShape::PARABOLIC);
-        case XsectShape::POWER:
-            return static_cast<int>(XSectShape::POWERFUNC);
-        case XsectShape::MODBASKETHANDLE:
-            return static_cast<int>(XSectShape::MOD_BASKET);
-        case XsectShape::EGGSHAPED:
-            return static_cast<int>(XSectShape::EGGSHAPED);
-        case XsectShape::HORSESHOE:
-            return static_cast<int>(XSectShape::HORSESHOE);
-        case XsectShape::GOTHIC:
-            return static_cast<int>(XSectShape::GOTHIC);
-        case XsectShape::CATENARY:
-            return static_cast<int>(XSectShape::CATENARY);
-        case XsectShape::SEMIELLIPTICAL:
-            return static_cast<int>(XSectShape::SEMIELLIPTICAL);
-        case XsectShape::BASKETHANDLE:
-            return static_cast<int>(XSectShape::BASKETHANDLE);
-        case XsectShape::SEMICIRCULAR:
-            return static_cast<int>(XSectShape::SEMICIRCULAR);
-        case XsectShape::RECT_TRIANG:
-            return static_cast<int>(XSectShape::RECT_TRIANG);
-        case XsectShape::RECT_ROUND:
-            return static_cast<int>(XSectShape::RECT_ROUND);
-        case XsectShape::HORIZ_ELLIPSE:
-            return static_cast<int>(XSectShape::HORIZ_ELLIPSE);
-        case XsectShape::VERT_ELLIPSE:
-            return static_cast<int>(XSectShape::VERT_ELLIPSE);
-        case XsectShape::ARCH:
-            return static_cast<int>(XSectShape::ARCH);
-        case XsectShape::IRREGULAR:
-            return static_cast<int>(XSectShape::IRREGULAR);
-        case XsectShape::CUSTOM:
-            return static_cast<int>(XSectShape::CUSTOM);
-        case XsectShape::FORCE_MAIN:
-            return static_cast<int>(XSectShape::FORCE_MAIN);
-        case XsectShape::STREET_XSECT:
-            return static_cast<int>(XSectShape::STREET_XSECT);
-        case XsectShape::DUMMY:
-            return static_cast<int>(XSectShape::DUMMY);
-        default:
-            return static_cast<int>(XSectShape::DUMMY);
-        }
-    };
-
-    std::vector<XSectParams> xsect_params(static_cast<std::size_t>(n_links));
+/// Assemble the per-link XSectParams the batch layer is grouped from.
+///
+/// Factored out of Router::init so Router::refreshConduitGeometry can rebuild
+/// the groups after a run-time cross-section change without a second, drifting
+/// copy of this field list. @p out must already be sized to ctx.n_links().
+void fillXSectParamsArray(SimulationContext& ctx, std::vector<XSectParams>& out) {
+    const int n_links = static_cast<int>(out.size());
     for (int j = 0; j < n_links; ++j) {
         auto uj = static_cast<std::size_t>(j);
         if (ctx.links.type[uj] != LinkType::CONDUIT)
             continue;
 
-        auto& xs = xsect_params[uj];
-        xs.type = translateShape(ctx.links.xsect_shape[uj]);
+        auto& xs = out[uj];
+        xs.type = link::translateShape(ctx.links.xsect_shape[uj]);
         // Cache translated shape code to avoid per-timestep switch dispatch
         ctx.links.xsect_batch_shape[uj] = xs.type;
         xs.y_full = ctx.links.xsect_y_full[uj];
@@ -434,6 +381,28 @@ void Router::init(SimulationContext& ctx, RouteModel model) {
             ctx.links.xsect_w_max[uj] = xs.w_max;
         }
     }
+}
+
+} // namespace
+
+void Router::init(SimulationContext& ctx, RouteModel model) {
+    checkpoint_context_ = nullptr;
+    checkpoint_owned_session_ = false;
+    checkpoint_model_.clear();
+    checkpoint_time_ = checkpoint_step_end_ = 0.0;
+    checkpoint_ready_ = checkpoint_prepared_ = checkpoint_step_finished_ = false;
+    model_ = model;
+
+    int n_links = ctx.n_links();
+    int n_nodes = ctx.n_nodes();
+
+    // Build XSectParams array from ctx.links SoA fields. LinkData::XsectShape
+    // and XSectBatch::XSectShape have different orderings (LinkData follows
+    // legacy enums.h with CIRCULAR=0; XSectBatch prepends DUMMY=0 and
+    // reorders some shapes) — link::translateShape (Link.cpp) is the single
+    // canonical mapping between them.
+    std::vector<XSectParams> xsect_params(static_cast<std::size_t>(n_links));
+    fillXSectParamsArray(ctx, xsect_params);
 
     applyConduitLengthening(ctx, model);
 
@@ -442,6 +411,10 @@ void Router::init(SimulationContext& ctx, RouteModel model) {
 
     // Attach transect tables for IRREGULAR cross-sections
     groups_.attachTransectTables(ctx);
+
+    // Attach compiled Chebyshev boundaries for POLYGON cross-sections (and,
+    // under XSECT_GEOMETRY EXACT, any other shape too).
+    groups_.attachChebSections(ctx);
 
     // Cache outfall → connecting-conduit mapping so setAllOutfallDepths
     // skips an O(n_links) inner scan on every Picard iteration.
@@ -514,6 +487,56 @@ void Router::init(SimulationContext& ctx, RouteModel model) {
         dw_solver_.tpa_celerity = ctx.options.tpa_celerity; // #156
 
         dw_solver_.init(n_nodes, n_links, groups_, ctx);
+        // A conduit that starts above its crown books its slot water now, before
+        // the mass balance records the initial storage (issues #249, #250).
+        dw_solver_.seedSurchargedStart(ctx);
+        dw_solver_.attachDeviceMarcher(nullptr, ctx);
+
+        // DW_BACKEND: OMP or CUDA runs the Picard loop on the
+        // plugin's device marcher (dw/DwDeviceMarcher.hpp) when the model is
+        // inside its scope and the plugin is usable; otherwise the CPU solver
+        // runs and the run says why, once. AUTO stays on the CPU, as
+        // FV_BACKEND AUTO does. OPENSWMM_DW_BACKEND overrides the option as
+        // OPENSWMM_FV_BACKEND overrides FV_BACKEND; an unrecognised value acts
+        // as CPU.
+        fv::Backend dw_backend = ctx.options.dw_backend;
+        if (const char* env = std::getenv("OPENSWMM_DW_BACKEND"); env && *env) {
+            std::string token(env);
+            for (char& c : token)
+                c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+            if (!parseDwBackend(token, dw_backend)) {
+                ctx.warnings.push_back(format_warning(WARN_DW_BACKEND_CPU, env,
+                                                      "(invalid OPENSWMM_DW_BACKEND value)"));
+                dw_backend = fv::Backend::CPU;
+            }
+        }
+        if (dw_backend != fv::Backend::CPU && dw_backend != fv::Backend::AUTO) {
+            const std::string token = dwBackendToken(dw_backend);
+            std::string why = dw_solver_.deviceScope(ctx);
+            if (!why.empty()) {
+                why = "outside its scope: " + why;
+            } else {
+                std::string backend = token, label;
+                for (char& c : backend)
+                    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                try {
+                    auto marcher =
+                        fv::makeDwDeviceMarcher(backend, ctx.options.num_threads, &label, &why);
+                    if (marcher) {
+                        dw_solver_.attachDeviceMarcher(std::move(marcher), ctx);
+                        if (const char* trace = std::getenv("OPENSWMM_DW_DIAGNOSTICS");
+                            trace && std::strcmp(trace, "1") == 0)
+                            std::fprintf(stderr, "[openswmm DW] using device backend: %s\n",
+                                         label.c_str());
+                    }
+                } catch (const std::exception& error) {
+                    dw_solver_.attachDeviceMarcher(nullptr, ctx);
+                    why = std::string("the device marcher failed: ") + error.what();
+                }
+            }
+            if (!dw_solver_.hasDeviceMarcher())
+                ctx.warnings.push_back(format_warning(WARN_DW_BACKEND_CPU, token, "(" + why + ")"));
+        }
         break;
     }
     case RouteModel::FV: {
@@ -557,6 +580,9 @@ std::unique_ptr<Router> Router::privateDynamicWaveWindow() const {
     if (model_ != RouteModel::DYNWAVE || checkpoint_context_ || !dw_solver_.isInitialized())
         throw std::runtime_error(
             "Private Richards routing requires initialized dynamic wave outside a checkpoint session.");
+    // Unreachable today (the device scope has no LID nodes); the copy would drop the marcher.
+    if (dw_solver_.hasDeviceMarcher())
+        throw std::runtime_error("Private Richards routing does not run on a DW_BACKEND device.");
     auto r = std::make_unique<Router>();
     r->model_ = model_;
     r->groups_ = groups_;
@@ -603,7 +629,10 @@ int Router::stepImpl(SimulationContext& ctx, double dt, double evap_rate,
     //    themselves before step().
 
     // 2. Init node flows from laterals and losses (includes storage evap)
-    initNodeFlows(ctx, dt, evap_rate);
+    {
+        perf::ProcessTimer t_init(perf::ProcessPhase::step_init_node_flows);
+        initNodeFlows(ctx, dt, evap_rate);
+    }
 
     // 2b. Compute conduit evaporation and seepage loss rates.
     // For DYNWAVE this is done PER Picard iteration inside DWSolver::execute
@@ -621,7 +650,10 @@ int Router::stepImpl(SimulationContext& ctx, double dt, double evap_rate,
     // = this step's start), and re-evaluates at the end of THIS step only
     // from iteration 1 on (dynwave.c:600, inside the iteration loop —
     // DynamicWave.cpp's Step 4b). KW/SF set it once at init (flowrout.c:390).
-    outfall::setAllOutfallDepths(ctx, 0.0);
+    {
+        perf::ProcessTimer t_outfalls(perf::ProcessPhase::step_outfall_depths);
+        outfall::setAllOutfallDepths(ctx, 0.0);
+    }
 
     // 4. Dispatch to solver
     int iters = 0;
@@ -950,6 +982,9 @@ void Router::computeConduitLosses(SimulationContext& ctx, double dt, double evap
             if (length <= 0.0)
                 length = CD.mod_length[ucr];
             int batch_shape = links.xsect_batch_shape[uj];
+            const int cheb_idx = links.xsect_cheb_idx[uj];
+            // The compiled boundary decides for a POLYGON (or an EXACT section).
+            const bool isOpenShape = link::isOpenSection(links, uj, ctx.cheb_sections);
 
             // Evaporation for open conduits only.
             //
@@ -972,7 +1007,9 @@ void Router::computeConduitLosses(SimulationContext& ctx, double dt, double evap
             // rate an exchange, so the gate is the effective conductivity.
             const bool gw_two_way = !CD.gw_coupled.empty() && CD.gw_coupled[ucr] != 0;
             const double k_seep = gw_two_way ? CD.gw_kc[ucr] : CD.seep_rate[ucr];
-            const bool wantEvap = xsect::isOpen(batch_shape) && evap_rate > 0.0;
+            // isOpenShape (above) is the cheb-aware test; xsect::isOpen(batch_shape)
+            // would be blind to a POLYGON / EXACT compiled boundary.
+            const bool wantEvap = isOpenShape && evap_rate > 0.0;
             const bool wantSeep = k_seep > 0.0;
             if (wantEvap || wantSeep) {
                 // Faithful params (matching DynamicWave.cpp::buildXSP): the
@@ -1010,6 +1047,8 @@ void Router::computeConduitLosses(SimulationContext& ctx, double dt, double evap
                         xs.transect_tbl_size = transect::N_TRANSECT_TBL;
                     }
                 }
+                if (cheb_idx >= 0 && static_cast<std::size_t>(cheb_idx) < ctx.cheb_sections.size())
+                    xs.cheb = &ctx.cheb_sections[static_cast<std::size_t>(cheb_idx)];
 
                 if (wantEvap) {
                     double top_width;
@@ -1273,6 +1312,18 @@ void Router::updateLinkStates(SimulationContext& ctx) {
  * mod_length/rough_factor: the mesh reuses that lengthening as its Δx floor and
  * the friction closure as its rough_factor, so the two must already agree.
  */
+double Router::debitFvNode(SimulationContext& ctx, int node, double volume) {
+    auto* native = dynamic_cast<fv::ExplicitFvSolver*>(fv_solver_.get());
+    if (model_ != RouteModel::FV || !native)
+        return 0.0;
+    const double paid = native->debitNode(node, volume);
+    const auto un = static_cast<std::size_t>(node);
+    ctx.nodes.head[un] = fv_state_.node_head[un];
+    ctx.nodes.depth[un] = std::max(0.0, fv_state_.node_head[un] - ctx.nodes.invert_elev[un]);
+    ctx.nodes.volume[un] = fv_state_.node_volume[un];
+    return paid;
+}
+
 void Router::refreshFvNodePonding(SimulationContext& ctx) {
     if (model_ != RouteModel::FV || fv_mesh_.n_nodes() == 0)
         return;
@@ -1564,6 +1615,15 @@ void Router::initFv(SimulationContext& ctx) {
                 const double avg = 0.5 * (y1 + y2);
                 if (avg > g.y_full && avg > init_depth)
                     init_depth = avg;
+                // The same average is also floored at FUDGE (1e-4 ft), which
+                // the dynamic wave carries harmlessly. Seeded into the cells it
+                // is water: every dry conduit started 1e-4 ft deep, and on the
+                // SWASHES Ritter deck that film sat at rest on the dry bed out
+                // to the wall, so the front read 84 cells ahead of the analytic
+                // one (#226). Seed the end-node average where only the floor
+                // lifted it; the VJ branch above never applied the floor.
+                else if (avg < constants::FUDGE && init_depth <= constants::FUDGE)
+                    init_depth = avg;
             }
         }
         const double uniform = fv::kernels::areaOfDepth(g, init_depth);
@@ -1608,7 +1668,18 @@ void Router::initFv(SimulationContext& ctx) {
         fv_state_.node_head[un] = ctx.nodes.invert_elev[un] + ctx.nodes.depth[un];
     }
 
-    fv_solver_ = fv::makeNetworkSolver(fv_opts_, &fv_backend_, nc, ctx.options.num_threads);
+    std::string fv_fallback, fv_device_notice;
+    fv_solver_ = fv::makeNetworkSolver(fv_opts_, &fv_backend_, nc, ctx.options.num_threads,
+                                       &fv_fallback, &fv_device_notice);
+    // A requested device backend that could not be used is said here, not only on stderr: a GUI
+    // or library caller never sees stderr and would read a CPU run as a device run.
+    if (!fv_fallback.empty())
+        fv_warnings_.push_back(
+            format_warning(WARN_FV_OPTION_INERT, "FV_BACKEND",
+                           "(" + fv_fallback + "; the CPU solver runs instead)"));
+    // The run uses the device, but not the GPU device this process asked for (an advisory, code 0).
+    if (!fv_device_notice.empty())
+        fv_warnings_.push_back("FV backend '" + fv_backend_ + "': " + fv_device_notice);
     if (std::any_of(ctx.nodes.storage_area.begin(), ctx.nodes.storage_area.end(),
                     [](double area) { return area > 0.0; }) &&
         !dynamic_cast<fv::ExplicitFvSolver*>(fv_solver_.get())) {
@@ -1625,9 +1696,9 @@ void Router::initFv(SimulationContext& ctx) {
             if (fv_backend_.rfind("metal", 0) == 0)
                 throw std::runtime_error("Metal FV network does not support " + why);
             fv_native->attachDeviceMarcher(nullptr);
-            fv_warnings_.push_back(format_warning(
-                WARN_FV_OPTION_INERT, "FV backend '" + fv_backend_ + "' not used: " + why +
-                                          " is outside its scope; the CPU solver runs instead"));
+            fv_warnings_.push_back(
+                format_warning(WARN_FV_OPTION_INERT, "FV backend '" + fv_backend_ + "'",
+                               "(outside its scope: " + why + "; the CPU solver runs instead)"));
             fv_backend_ = "cpu (explicit finite volume)";
         }
     }
@@ -1648,7 +1719,7 @@ void Router::initFv(SimulationContext& ctx) {
             ctx.nodes.volume[n] =
                 ctx.nodes.type[n] == NodeType::OUTFALL ? 0 : fv_state_.node_volume[n];
 
-    if (std::getenv("OPENSWMM_FV_RECEIPT_TRACE") ||
+    if (openswmm::io::trace_env("OPENSWMM_FV_RECEIPT_TRACE") ||
         (!ctx.options.ignore_quality && ctx.options.quality_solver == QualitySolverKind::LEGACY &&
          (ctx.n_pollutants() > 0 || ctx.reactions.n_species() > 0 || ctx.options.water_age ||
           ctx.options.heat_transport)))
@@ -1860,7 +1931,7 @@ int Router::stepFv(SimulationContext& ctx, double dt,
 
     std::vector<double> trace_start_cells, trace_start_nodes, trace_start_carry;
     auto* trace_native = dynamic_cast<fv::ExplicitFvSolver*>(fv_solver_.get());
-    const char* trace_path = std::getenv("OPENSWMM_FV_RECEIPT_TRACE");
+    const char* trace_path = openswmm::io::trace_env("OPENSWMM_FV_RECEIPT_TRACE");
     if (trace_path && trace_native) {
         trace_start_cells = fv_state_.cell_a;
         trace_start_nodes = fv_state_.node_volume;
@@ -2072,13 +2143,63 @@ bool Router::fvNative() const noexcept {
            dynamic_cast<const fv::ExplicitFvSolver*>(fv_solver_.get()) != nullptr;
 }
 
+std::string fvDeviceStepCauses(const SimulationContext& ctx) {
+    const auto& opt = ctx.options;
+    bool evaporation = opt.evap_type >= 2; // TIMESERIES, TEMPERATURE or FILE
+    for (int m = 0; m < 12; ++m)
+        evaporation = evaporation || opt.evap_values[m] > 0.0 || ctx.adjust_evap[m] > 0.0;
+    bool open_conduit = false;
+    bool seepage = false;
+    const auto& CD = ctx.link_subtypes.conduits;
+    for (int j = 0; j < ctx.n_links(); ++j) {
+        const auto uj = static_cast<std::size_t>(j);
+        if (ctx.links.type[uj] != LinkType::CONDUIT)
+            continue;
+        // This runs on an opened model, before initialize() fills xsect_batch_shape (0, DUMMY,
+        // an open shape): a link without a compiled section answers by its authored shape.
+        open_conduit =
+            open_conduit || (ctx.links.xsect_cheb_idx[uj] >= 0
+                                 ? link::isOpenSection(ctx.links, uj, ctx.cheb_sections)
+                                 : xsect::isOpen(link::translateShape(ctx.links.xsect_shape[uj])));
+        const int cr = ctx.link_subtypes.conduit_row(j);
+        seepage = seepage || (cr >= 0 && static_cast<std::size_t>(cr) < CD.seep_rate.size() &&
+                              CD.seep_rate[static_cast<std::size_t>(cr)] > 0.0);
+    }
+    std::string causes;
+    auto add = [&causes](const char* cause) {
+        if (!causes.empty())
+            causes += "; ";
+        causes += cause;
+    };
+    if (evaporation && open_conduit)
+        add("conduit evaporation");
+    if (seepage)
+        add("conduit seepage");
+    if (opt.rpt_link_steps)
+        add("the LINK_STEPS report");
+    return causes;
+}
+
+std::string Router::fvDeviceFallbackSummary() const {
+    const auto* native = model_ == RouteModel::FV
+                             ? dynamic_cast<const fv::ExplicitFvSolver*>(fv_solver_.get())
+                             : nullptr;
+    if (!native || !native->hasDeviceMarcher() || !native->deviceFallbackReason())
+        return {};
+    const long total = native->deviceAdvances() + native->deviceFallbacks();
+    return format_warning(
+        WARN_FV_OPTION_INERT, "FV backend '" + fv_backend_ + "'",
+        "(" + std::to_string(native->deviceFallbacks()) + " of " + std::to_string(total) +
+            " routing steps ran on the CPU loop: " + native->deviceFallbackReason() + ")");
+}
+
 bool Router::fvNodeKeepsOverflow(int node) const noexcept {
     if (!fvNative() || node < 0 || node >= fv_mesh_.n_nodes())
         return false;
     return fv_mesh_.node_can_pond[static_cast<std::size_t>(node)] != 0;
 }
 
-double Router::inletNodeStorageArea(int node) const noexcept {
+double Router::inletNodeStorageArea(int node) const {
     if (fvNative() && node >= 0 && node < fv_mesh_.n_nodes()) {
         const auto un = static_cast<std::size_t>(node);
         double area = fv_mesh_.node_area[un];
@@ -2526,6 +2647,128 @@ void Router::publishFv(SimulationContext& ctx, double dt) {
         if (lat > 0.0)
             ctx.nodes.outflow[un] += lat;
     }
+}
+
+// ============================================================================
+// Router::refreshConduitGeometry — run-time cross-section change (Phase 7)
+// ============================================================================
+
+namespace {
+
+/// The mesh row a link owns, or -1: conduit_link is the mesh's own row -> link
+/// map, so this stays correct even if the FV mesh skipped conduits the context
+/// still carries (a DUMMY conduit is left unmeshed on purpose).
+int fvConduitRow(const fv::NetworkMeshData& mesh, int link_j) {
+    for (int r = 0; r < mesh.n_conduits(); ++r)
+        if (mesh.conduit_link[static_cast<std::size_t>(r)] == link_j)
+            return r;
+    return -1;
+}
+
+} // namespace
+
+bool Router::canRefreshConduitGeometry(const SimulationContext& ctx, int link_j,
+                                       const XSectParams& candidate) const {
+    if (model_ != RouteModel::FV || !fv_solver_)
+        return false;
+    if (link_j < 0 || link_j >= ctx.n_links())
+        return false;
+    const int row = fvConduitRow(fv_mesh_, link_j);
+    if (row < 0)
+        return false;
+    if (!(candidate.y_full > 0.0) || !(candidate.a_full > 0.0))
+        return false;
+    // The same construction refreshConduitGeometry performs, on a scratch
+    // geometry: a closure without a slot would divide by t_slot == 0 above the
+    // crown, so it is refused here rather than discovered as a NaN mid-run.
+    fv::FvGeometry g{};
+    fv::buildGeometry(
+        candidate, xsect::isOpen(candidate), fv_opts_.slot_celerity, g,
+        fv_mesh_
+            .geom[static_cast<std::size_t>(fv_mesh_.conduit_section[static_cast<std::size_t>(row)])]
+            .barrels);
+    return g.t_slot > 0.0;
+}
+
+bool Router::refreshConduitGeometry(SimulationContext& ctx, int link_j, fv::GeomChangePolicy policy,
+                                    double t_now, double bed_offset, double* displaced) {
+    if (displaced)
+        *displaced = 0.0;
+    if (model_ != RouteModel::FV || !fv_solver_)
+        return false;
+    if (link_j < 0 || link_j >= ctx.n_links())
+        return false;
+
+    // Batch SoA first: the FV closure is built from an XSectParams assembled
+    // out of the same link fields, so a stale group entry would otherwise be
+    // the one copy that still describes the old section.
+    if (!groups_.refreshLink(ctx, link_j)) {
+        std::vector<XSectParams> params(static_cast<std::size_t>(ctx.n_links()));
+        fillXSectParamsArray(ctx, params);
+        groups_.build(params.data(), ctx.n_links());
+        groups_.attachTransectTables(ctx);
+        groups_.attachChebSections(ctx);
+    }
+
+    // Find the conduit row this link owns a mesh entry for.
+    const int row = fvConduitRow(fv_mesh_, link_j);
+    if (row < 0)
+        return false;
+
+    const auto ur = static_cast<std::size_t>(row);
+    XSectParams xs = link::buildXSectParams(ctx.links, static_cast<std::size_t>(link_j),
+                                            &ctx.transect_tables, &ctx.cheb_sections);
+    if (!(xs.y_full > 0.0) || !(xs.a_full > 0.0))
+        return false;
+
+    fv::FvGeometry g_new{};
+    // mesh.geom is indexed by SECTION (sections are shared between conduits
+    // with identical geometry), not by conduit row — conduit_section maps one
+    // to the other.
+    fv::buildGeometry(
+        xs, xsect::isOpen(xs), fv_opts_.slot_celerity, g_new,
+        fv_mesh_.geom[static_cast<std::size_t>(fv_mesh_.conduit_section[ur])].barrels);
+
+    // A section whose area does not grow with depth above the crown has no
+    // invertible closure: depthOfArea's `y_full + (a - a_crown)/t_slot` branch
+    // divides by t_slot, so t_slot == 0 turns any surcharged cell into an
+    // infinite depth. buildGeometry only produces that from a degenerate
+    // section, and refusing here converts a mid-run NaN into a rejected call.
+    if (!(g_new.t_slot > 0.0))
+        return false;
+
+    // Friction and loss scalars are per-CONDUIT, not per-section — and since
+    // the shared-section refactor they LIVE per conduit, on the mesh
+    // (conduit_roughness / _rough_factor / _loss_inlet / _loss_outlet /
+    // _slope), not on FvGeometry. So a replacement section carries none of
+    // them and there is nothing to copy across: the conduit keeps its own
+    // roughness and losses untouched. (This used to copy them off the old
+    // FvGeometry, which also indexed mesh.geom by conduit ROW — wrong now
+    // that geom is indexed by SECTION via mesh.conduit_section.)
+    g_new.bed_offset = bed_offset;
+
+    const double vol = fv_solver_->refreshConduitGeometry(row, g_new, t_now, policy);
+
+    // Re-derive the link's reported storage from the reconciled cells. Without
+    // this the cached value stays at whatever the last completed routing step
+    // wrote, so the displaced volume would be invisible to every consumer that
+    // reads links.volume — and, more practically, unverifiable: the identity
+    // that makes the returned number checkable is
+    // `volume_before - volume_after == displaced`.
+    {
+        const int c0 = fv_mesh_.conduit_cell_begin[ur];
+        const int nc = fv_mesh_.conduit_cell_count[ur];
+        double v = 0.0;
+        for (int i = 0; i < nc; ++i) {
+            const auto uc = static_cast<std::size_t>(c0 + i);
+            v += fv_state_.cell_a[uc] * fv_mesh_.cell_dx[uc];
+        }
+        ctx.links.volume[static_cast<std::size_t>(link_j)] = v;
+    }
+
+    if (displaced)
+        *displaced = vol;
+    return true;
 }
 
 } // namespace openswmm

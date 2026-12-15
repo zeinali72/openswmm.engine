@@ -106,6 +106,8 @@
 #include "../data/InfraData.hpp"
 #include "../data/NodeCoupling2DData.hpp"
 #include "../hydraulics/Transect.hpp"
+#include "../hydraulics/XSectBoundary.hpp"
+#include "../hydraulics/ChebSection.hpp"
 #include "../data/HydrologyData.hpp"
 #include "../data/ForcingData.hpp"
 #include "../hydrology/Climate.hpp"
@@ -114,6 +116,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <string>
 #include <utility>
@@ -833,11 +836,63 @@ struct SimulationContext {
     TransectStore transects;
     /// Built transect geometry tables (indexed same as transects).
     std::vector<transect::TransectData> transect_tables;
+
+    /**
+     * @brief Compiled piecewise-Chebyshev cross-sections (Phase 4/5).
+     * @details One entry per distinct compiled boundary — every POLYGON
+     *          link's `[CURVES] XPOLYGON` curve (memoized by
+     *          (curve, scale, is_open), see PostParseResolver), and, under
+     *          `[OPTIONS] XSECT_GEOMETRY EXACT`, one per distinct built-in
+     *          (shape, y_full, w_max) too. Both memoizations mean the pool is
+     *          usually far smaller than one entry per link: measured on
+     *          Bellinge (953 CIRCULAR conduits), dedup collapses them to 46
+     *          unique sections (promptperf.md Phase C — see ChebSection.hpp's
+     *          own note for the full finding).
+     *          `LinkData::xsect_cheb_idx` indexes into this. `std::deque`,
+     *          NOT `std::vector`: `XSectParams::cheb` holds raw pointers into
+     *          it, and a vector's reallocation-on-growth would dangle them —
+     *          mirroring the same stability concern already documented for
+     *          @ref transect_tables in XSectBatch.cpp. A deque never
+     *          invalidates existing elements on push_back, and its per-chunk
+     *          overhead is negligible beside the sections' own stores.
+     */
+    std::deque<chebsec::ChebSection> cheb_sections;
+
+    /**
+     * @brief Source boundary (arcs/lines) behind each @ref cheb_sections
+     *        entry, indexed identically. Host-only; kept only so a boundary
+     *        can be recompiled later (e.g. Phase 7 run-time geometry
+     *        changes) without re-parsing the originating curve.
+     */
+    std::deque<std::vector<xsboundary::BElem>> cheb_boundaries;
+
+    /**
+     * @brief Slots of @ref cheb_sections / @ref cheb_boundaries no link points
+     *        at any more, left behind by run-time section changes
+     *        (input::release_cheb_slot). The next section compiled takes one
+     *        back before the pools grow (input::take_cheb_slot), so a client
+     *        re-applying a link's section thousands of times holds at most
+     *        two slots. Host-only, like the pools.
+     */
+    std::vector<int> cheb_free_slots;
     /// Bumped whenever a link's cross-section/flow properties are recomputed
     /// mid-run (C-API setters via recompute_conduit_flow_properties), so
     /// consumers holding per-link XSectParams caches know to rebuild
     /// (e.g. SWMMEngine's reporting-path cache).
     std::uint64_t xsect_generation = 0;
+
+    /**
+     * @brief Links whose cross-section was replaced at run time (Phase 7).
+     *
+     * @details Populated by swmm_link_set_polygon once the run has STARTED.
+     *          A hotstart file records depths and flows but NOT geometry, so a
+     *          file saved after such a change reloads with the `.inp` shape and
+     *          the changed run's depths — the two no longer describe the same
+     *          model. SAVE HOTSTART warns when this is non-empty rather than
+     *          serialising the modified boundary chain, which would need a new
+     *          `.hsf` version the legacy reader could not consume.
+     */
+    std::vector<int> xsect_runtime_changed_links;
 
     /// True when the model was loaded from a GeoPackage, whose hydraulic fields
     /// are stored in CANONICAL internal units (feet/cfs/ft³) — NOT the display
@@ -1220,6 +1275,72 @@ struct SimulationContext {
      */
     std::vector<double> coupled_pond_area;
     std::vector<double> coupled_pond_band;
+
+    /**
+     * @brief Sealed-lid state of the 2D-coupled nodes with a surcharge depth.
+     * @details Set by SurfaceRouter2D::initialize, n_nodes long whenever the model is
+     *          2D-coupled. A coupled MANHOLE, GRATE, CURB or OPEN node with SurDepth > 0
+     *          starts sealed: it neither ponds nor exchanges with the mesh, and surcharges
+     *          like a sealed junction up to rim + SurDepth. When its head reaches that level
+     *          the lid blows out (SurfaceRouter2D::updateSealedLids): the head drops to the
+     *          rim, the node ponds on its mesh footprint and exchanges at the rim for its
+     *          BLOWOUT_DURATION, then the lid is capped again at once and the pond above
+     *          the rim moves onto the mesh. coupled_lid_sealed holds a LidState;
+     *          coupled_blowout_remaining is the seconds the blown lid stays open (+inf =
+     *          never capped again; -1 while capped or for a node without a lid).
+     */
+    enum LidState : std::uint8_t {
+        kLidOpen = 0,   ///< no lid, or a blown lid: ponds and exchanges at the rim
+        kLidSealed = 1, ///< the lid holds: no pond, no exchange, surcharges to rim + SurDepth
+    };
+    std::vector<std::uint8_t> coupled_lid_sealed;
+    std::vector<double> coupled_blowout_remaining;
+    /// Per node: the pond (1D ft3) a lid capped this routing step took off the node, for the
+    /// 2D surface to spread over the node's coupling cells after the step. Set before the step
+    /// (SurfaceRouter2D::updateSealedLids, then SWMMEngine::releaseCappedPonds), consumed by
+    /// SurfaceRouter2D::advancePostRouting; 0 between steps. A split network process sends it
+    /// with each phase request.
+    std::vector<double> coupled_lid_release;
+    /// Per node: lid blowouts so far, seconds spent blown, and the date of the first blowout
+    /// (0 = none).
+    std::vector<int> coupled_blowout_count;
+    std::vector<double> coupled_time_blown;
+    std::vector<double> coupled_first_blowout;
+    /// The coupled nodes with a sealed lid, ascending, and per node the blowout duration in
+    /// seconds (its BLOWOUT_DURATION, else COUPLING_BLOWOUT_DURATION; 0 = never capped again).
+    /// Set by SurfaceRouter2D::initialize; a split network process takes them from the
+    /// surface's geometry frame, since it advances the lids itself.
+    std::vector<int> coupled_lid_nodes;
+    std::vector<double> coupled_blowout_duration;
+
+    /**
+     * @brief Whether node i may pond above its rim.
+     * @details A 2D-coupled node ponds on its mesh footprint whatever ALLOW_PONDING says,
+     *          unless its sealed lid holds; any other node ponds
+     *          under ALLOW_PONDING. The caller still requires a positive ponded area.
+     */
+    bool nodeMayPond(std::size_t i) const noexcept {
+        if (i < coupled_node.size() && coupled_node[i])
+            return !(i < coupled_lid_sealed.size() && coupled_lid_sealed[i] == kLidSealed);
+        return options.allow_ponding;
+    }
+
+    /// A 2D-coupled node that ponds on its footprint: its lid is open (always, for a node
+    /// without a sealed lid).
+    bool coupledPondOpen(std::size_t i) const noexcept {
+        return i < coupled_node.size() && coupled_node[i] &&
+               !(i < coupled_lid_sealed.size() && coupled_lid_sealed[i] == kLidSealed);
+    }
+
+    /**
+     * @brief Public lid code of node i, as the C API, the report and the 2D results file give it.
+     * @return 0 no sealed lid, 1 sealed, 2 blown out.
+     */
+    int lidStateCode(int i) const noexcept {
+        if (!std::binary_search(coupled_lid_nodes.begin(), coupled_lid_nodes.end(), i))
+            return 0;
+        return coupled_lid_sealed[static_cast<std::size_t>(i)] == kLidSealed ? 1 : 2;
+    }
 
     /**
      * @brief Remaining seconds of the current 1D↔2D coupling delivery window.
@@ -1790,7 +1911,7 @@ struct SimulationContext {
 
     /// Top-N element statistic entry (matching legacy TMaxStats).
     struct MaxStats {
-        int obj_type = -1;  ///< 0 = NODE, 1 = LINK
+        int obj_type = -1;  ///< 0 = NODE, 1 = LINK, 2 = pressure-step-limited NODE
         int index = -1;     ///< element index (-1 = unused slot)
         double value = 0.0; ///< statistic value (percentage or index)
     };
@@ -2199,6 +2320,14 @@ struct SimulationContext {
     std::string inp_file_path;
 
     /**
+     * @brief Folder holding the input-file copies a model container restored on open
+     *        (external_inputs::restore); empty for a model read from an .inp file.
+     * @details The .inp writer copies the files in it beside a new .inp, so the .inp does not
+     *          depend on the container.
+     */
+    std::string container_inputs_dir;
+
+    /**
      * @brief Identifier of this execution, set by SWMMEngine::open() (see newRunId()).
      *
      * Result, report and restart writers key what they store by it, so two runs into one file
@@ -2280,10 +2409,18 @@ struct SimulationContext {
         finishRanked(non_converged_list);
         if (!dw || options.variable_step == 0.0 || step_count == 0)
             return;
+        const double inv_steps = 100.0 / static_cast<double>(step_count);
         for (int j = 0; j < n_nodes(); ++j) {
-            const double x = courant_critical_percent(0, j);
+            const auto u = static_cast<std::size_t>(j);
+            const double x = nodes.stat_time_courant_critical[u] * inv_steps;
             updateMaxStats(max_courant_crit, 0, j, x);
             addRanked(courant_crit_list, 0, j, x, 1.0);
+            if (u < nodes.stat_time_pressure_critical.size() &&
+                nodes.stat_time_pressure_critical[u] > 0.0) {
+                const double xp = nodes.stat_time_pressure_critical[u] * inv_steps;
+                updateMaxStats(max_courant_crit, 2, j, xp);
+                addRanked(courant_crit_list, 2, j, xp, 1.0);
+            }
         }
         for (int j = 0; j < n_links(); ++j) {
             const double x = courant_critical_percent(1, j);
@@ -2293,9 +2430,9 @@ struct SimulationContext {
         finishRanked(courant_crit_list);
     }
 
-    /// Percent of the routed steps at which node (obj_type 0) or link (1) @p idx was Courant
-    /// time-step critical; 0 without a variable dynamic-wave step (#41; legacy
-    /// stats_getCourantCritPercent). The Time-Step Critical Elements list ranks this value.
+    /// Percent of the routed steps at which node (obj_type 0) or link (1) @p idx was time-step
+    /// critical (Courant or pressure-limited); 0 without a variable dynamic-wave step (#41; legacy
+    /// stats_getCourantCritPercent). The Time-Step Critical Elements list ranks these values.
     double courant_critical_percent(int obj_type, int idx) const {
         const long step_count = routing_stats.n_steps;
         if (options.routing_model != RoutingModel::DYNWAVE || options.variable_step == 0.0 ||
@@ -2303,8 +2440,14 @@ struct SimulationContext {
             return 0.0;
         const double inv_steps = 1.0 / static_cast<double>(step_count);
         const auto u = static_cast<std::size_t>(idx);
-        const double t = obj_type == 0 ? nodes.stat_time_courant_critical[u]
-                                       : links.stat_time_courant_critical[u];
+        double t = 0.0;
+        if (obj_type == 0) {
+            t = nodes.stat_time_courant_critical[u];
+            if (u < nodes.stat_time_pressure_critical.size())
+                t += nodes.stat_time_pressure_critical[u];
+        } else {
+            t = links.stat_time_courant_critical[u];
+        }
         return 100.0 * (t * inv_steps);
     }
 

@@ -262,6 +262,51 @@ public:
     const XSectGroups& xsectGroups() const { return groups_; }
 
     /**
+     * @brief Whether refreshConduitGeometry would accept @p candidate for a link.
+     *
+     * @details Everything refreshConduitGeometry can refuse is checked here
+     *          without touching the context, the batch groups or the solver:
+     *          FV must be the running solver, the link must own a mesh row (a
+     *          DUMMY conduit is left unmeshed), and the candidate's closure must
+     *          have a usable slot. The C API calls this BEFORE it installs a new
+     *          section, so a refused change leaves the model exactly as it was.
+     *
+     * @param ctx        model context, unchanged.
+     * @param link_j     LinkData row.
+     * @param candidate  the section as it would be installed (its compiled
+     *                   boundary attached through XSectParams::cheb).
+     * @returns true when refreshConduitGeometry would succeed for it.
+     */
+    bool canRefreshConduitGeometry(const SimulationContext& ctx, int link_j,
+                                   const XSectParams& candidate) const;
+
+    /**
+     * @brief Adopt a link's changed cross-section mid-run (Phase 7).
+     *
+     * @details Rebuilds the batch SoA entry, rebuilds the conduit's FV closure,
+     *          and reconciles the water already in its cells under @p policy.
+     *          Call only BETWEEN routing steps.
+     *
+     * @param ctx        model context; the link's cross-section fields and
+     *                   `xsect_cheb_idx` must ALREADY be updated.
+     * @param link_j     LinkData row.
+     * @param policy     how to reconcile the water in place.
+     * @param t_now      current simulation time (s).
+     * @param bed_offset height of the new section's flow invert above the
+     *                   conduit's invert elevation (ft) — see
+     *                   FvGeometry::bed_offset. 0 for a section defined from
+     *                   the invert, positive for one sitting on a raised bed.
+     * @param[out] displaced  water volume removed from the conduit (ft³).
+     *
+     * @returns true on success; false when the link is not an FV-routed
+     *          conduit. FV is the only solver that carries a per-cell state
+     *          this can be reconciled against — see the C API's
+     *          SWMM_ERR_GEOMETRY contract.
+     */
+    bool refreshConduitGeometry(SimulationContext& ctx, int link_j, fv::GeomChangePolicy policy,
+                                double t_now, double bed_offset, double* displaced);
+
+    /**
      * @brief Report the topological cycle diagnostic from the most recent initialization.
      * @return True if KW/STEADY topological ordering detected a cycle; DW does not use this tree-order
      *     check.
@@ -397,6 +442,16 @@ public:
     void refreshFvNodePonding(SimulationContext& ctx);
 
     /**
+     * @brief Pay a volume out of an FV node's own state, as the spill-first loop does.
+     * @param[in,out] ctx Live context; the node's head, depth and volume are republished.
+     * @param[in] node Valid node index.
+     * @param[in] volume Volume to take, ft3.
+     * @return The volume paid (at most what the node holds above its floor); 0 unless
+     *     FLOW_ROUTING FV runs on the built-in solver.
+     */
+    double debitFvNode(SimulationContext& ctx, int node, double volume);
+
+    /**
      * @brief Tell whether the native FV solver keeps real water at a plain junction.
      *
      * Ordinary FV junctions are algebraic interfaces whose water stands in the incident cells; an
@@ -455,11 +510,16 @@ public:
      * @param[in] node Valid node index.
      * @return Storage area in ft2, positive.
      */
-    double inletNodeStorageArea(int node) const noexcept;
+    double inletNodeStorageArea(int node) const;
 
     /// Forward DWSolver::setLateralIterate (dynamic wave only; a no-op otherwise).
     void setLateralIterate(dynwave::DWSolver::LateralIterateFunc fn) {
         dw_solver_.setLateralIterate(std::move(fn));
+    }
+
+    /// Forward DWSolver::setInletConductance (dynamic wave only; a no-op otherwise).
+    void setInletConductance(dynwave::DWSolver::InletConductanceFunc fn) {
+        dw_solver_.setInletConductance(std::move(fn));
     }
 
     /// Lateral exchange re-solved at the top of each native-FV cycle: (ctx, dt, t_elapsed).
@@ -480,6 +540,16 @@ public:
 
     /// Backend label chosen by the FV factory ("cpu (...)", "omp (...)", ...).
     const std::string& fvBackend() const { return fv_backend_; }
+
+    /**
+     * @brief Say how many routing steps of a device run went to the CPU loop, and why.
+     *
+     * A device backend hands a routing step it cannot take (accepted-water tracking for conduit
+     * losses or quality, the conduit step record, ...) to the CPU loop. Call after the run.
+     * @return A formatted warning naming the backend, the count and the first reason; empty when
+     *     no device marcher is attached or every step ran on the device.
+     */
+    std::string fvDeviceFallbackSummary() const;
 
     /**
      * @brief Borrow accumulated FV initialization warnings.
@@ -569,9 +639,13 @@ private:
      * @param[in] expected Finite enclosing continuity water inventory in native ft3.
      * @param[in] routed True additionally requires previous-water quality receipt shape for every LID
      *     cell stack.
+     * @param[in] lid_state Staged per-node lid states (SimulationContext::LidState) of the
+     *     checkpoint being restored, which decide whether a coupled node ponds; null reads the
+     *     target's c.coupled_lid_sealed.
      */
     static void validateSessionStorage(const std::shared_ptr<RestartState>& s,
-                                       const SimulationContext& c, double expected, bool routed);
+                                       const SimulationContext& c, double expected, bool routed,
+                                       const std::vector<std::uint8_t>* lid_state = nullptr);
     /**
      * @brief Publish a previously validated replacement component state without throwing.
      *
@@ -907,6 +981,21 @@ private:
      */
     int executeSteadyFlow(SimulationContext& ctx, double dt);
 };
+
+/**
+ * @brief Name what in a model sends FV routing steps from a device backend to the CPU loop.
+ *
+ * A device marcher does not carry the accepted-water ledger, so a step with conduit evaporation
+ * or seepage (both charged per step by Router::computeConduitLosses) runs on the CPU loop, and
+ * so does every step while the conduit step record ([REPORT] LINK_STEPS) is on. Read from the
+ * input alone, so it works on an opened, not yet initialized model; evaporation counts when its
+ * source can be nonzero at all (a time series, temperature or file, or any positive monthly value
+ * or adjustment) and the network has an open conduit.
+ *
+ * @param[in] ctx Opened model.
+ * @return The causes joined by "; ", or empty when every step can run on the device.
+ */
+std::string fvDeviceStepCauses(const SimulationContext& ctx);
 
 } // namespace openswmm
 

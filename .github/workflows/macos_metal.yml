@@ -3,6 +3,7 @@ on:
   pull_request:
     paths:
       - 'cmake/*Metal*'
+      - 'scripts/bundle_metal_runtime.py'
       - 'src/engine/2d/gpu/**'
       - 'src/engine/2d/solver/**'
       - 'src/engine/core/**'
@@ -20,9 +21,12 @@ on:
       - 'tests/benchmarks/generated/soa_review_2026-10/pipeline_parallel/mixed_water_t1.inp'
       - '.github/workflows/macos_metal.yml'
   push:
-    branches: [swmm6_rel, 'feature/macos-metal', 'integration/macos-metal-fv']
+    # swmm6_rel is tested through its pull request, as in Unit Testing: a push trigger too queued every
+    # commit twice on the macOS arm64 runners, which GitHub could not supply for either on 2026-12-01.
+    branches: ['feature/macos-metal', 'integration/macos-metal-fv']
     paths:
       - 'cmake/*Metal*'
+      - 'scripts/bundle_metal_runtime.py'
       - 'src/engine/2d/gpu/**'
       - 'src/engine/2d/solver/**'
       - 'src/engine/core/**'
@@ -48,6 +52,12 @@ on:
 
 permissions:
   contents: read
+
+# One run per branch or pull request: a newer commit cancels the older run, queued ones included, so a
+# superseded commit stops waiting for a macOS arm64 runner.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:
@@ -81,7 +91,9 @@ jobs:
             echo "attempt $attempt of 3 failed: bootstrap-vcpkg" >&2
             sleep 20
           done
-          cmake --preset Darwin-metal -DOPENSWMM_BUILD_UNIT_TESTS=OFF \
+          # OPENSWMM_DEV_TRACE: check_metal_fv.py's first case sets OPENSWMM_FV_RECEIPT_TRACE, which only
+          # such a build reads (3ef7b6d0), and expects the Metal network to refuse the tracking.
+          cmake --preset Darwin-metal -DOPENSWMM_BUILD_UNIT_TESTS=OFF -DOPENSWMM_DEV_TRACE=ON \
             -DCMAKE_TOOLCHAIN_FILE="$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" \
             -DVCPKG_TARGET_TRIPLET=arm64-osx \
             -DOPENSWMM_ACPP_EXECUTABLE="$(command -v acpp)" \
@@ -93,6 +105,26 @@ jobs:
           rc=0
           ACPP_VISIBILITY_MASK=omp "$worker" </dev/null || rc=$?
           test "$rc" -eq 77
+      - name: Install the worker and check its bundle without the toolchain
+        shell: bash
+        env:
+          REQUIRE_METAL: ${{ inputs.hardware && '1' || '0' }}
+        run: |
+          set -euo pipefail
+          prefix="$RUNNER_TEMP/install"
+          cmake --install build/darwin-metal/src/engine/2d/gpu --prefix "$prefix"
+          worker="$prefix/lib/openswmm_metal_faces"
+          python3 -I scripts/bundle_metal_runtime.py --check "$worker"
+          if [ "$REQUIRE_METAL" != 1 ]; then
+            # The first step's toolchain: hide it so only the bundle can serve the worker.
+            mv "$RUNNER_TEMP/toolchain/install" "$RUNNER_TEMP/toolchain/install.offline"
+            trap 'mv "$RUNNER_TEMP/toolchain/install.offline" "$RUNNER_TEMP/toolchain/install"' EXIT
+          fi
+          status=0
+          ACPP_VISIBILITY_MASK=omp "$worker" </dev/null >"$RUNNER_TEMP/bundle-hidden.log" 2>&1 || status=$?
+          cat "$RUNNER_TEMP/bundle-hidden.log"
+          test "$status" -eq 77
+          grep -F 'no Metal GPU for OpenSWMM face flow' "$RUNNER_TEMP/bundle-hidden.log"
       - name: Run the CLI and check strict Metal selection
         shell: bash
         env:
@@ -114,10 +146,14 @@ jobs:
             exit 1
           fi
           grep -F 'no Metal GPU available for OpenSWMM face flow' hidden.log
-          if OPENSWMM_2D_METAL_FACES=1 "$cli" groundwater.inp groundwater.rpt groundwater.out >groundwater.log 2>&1; then
+          # A model that needs what Metal face flow lacks (here coupled groundwater) runs on the CPU
+          # marcher, with a message, instead of being refused (14a82c99).
+          if ! OPENSWMM_2D_METAL_FACES=1 "$cli" groundwater.inp groundwater.rpt groundwater.out >groundwater.log 2>&1; then
+            cat groundwater.log
             exit 1
           fi
-          grep -F 'Metal face flow does not support' groundwater.log
+          grep -F 'Metal face flow does not implement coupled groundwater' groundwater.log
+          grep -F 'using the CPU marcher for this model' groundwater.log
           if [ "$REQUIRE_METAL" = 1 ]; then
             OPENSWMM_2D_METAL_FACES=1 "$cli" model.inp metal.rpt metal.out 2>&1 | tee metal.log
             grep -F 'face_operator=metal queue_device=' metal.log

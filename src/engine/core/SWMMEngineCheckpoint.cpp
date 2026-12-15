@@ -2097,7 +2097,7 @@ void SWMMEngine::checkCheckpointProfile(bool attaching_surface) const {
                 "Water driver cursor is behind the engine.");
     }
     if (surface_router_.isActive()) {
-        if (surface_router_.options().reconstruction_order == 2)
+        if (surface_router_.options().rk2Stages())
             require(ctx_.snowpacks.config.met_file.empty() || !ctx_.snowpacks.meteorology.empty(),
                     "Managed RK2 requires its initialized immutable hourly meteorology cache.");
         require(ctx_.events.empty(),
@@ -2205,7 +2205,7 @@ void SWMMEngine::checkCheckpointProfile(bool attaching_surface) const {
                          ctx_.n_subcatches() == 0 && surface_router_.state().transport.n_msx > 0 &&
                          (twoD::CommonSourceStage::supportsMeshGroundQuality(
                               ctx_, surface_router_.state(), surface_router_.subsurface()) ||
-                          (surface_router_.options().reconstruction_order == 2 &&
+                          (surface_router_.options().rk2Stages() &&
                            (attaching_surface || surface_router_.standaloneRk2Checkpointing())));
         require(
             !surface_router_.isActive() || mesh_reactions,
@@ -2434,7 +2434,7 @@ SWMMEngine::continuationModel(double record_time,
         auto bridge = *source_delivery_;
         bridge.checkpoint(a, true, source_stage_->sources());
     }
-    if (surface_router_.isActive() && surface_router_.options().reconstruction_order == 2 &&
+    if (surface_router_.isActive() && surface_router_.options().rk2Stages() &&
         (ctx_.options.heat_transport || !ctx_.snowpacks.meteorology.empty())) {
         std::string profile = "managed RK2 shared radiation model v1";
         auto identity = surface::snowModelIdentity(ctx_, snow_.state());
@@ -2725,8 +2725,8 @@ std::string SWMMEngine::enableCheckpointingImpl(
                 "Enable engine checkpointing at start's initial session boundary.");
         router_.checkpoint_owned_session_ = true;
 #ifdef OPENSWMM_HAS_2D
-        const bool rk2_attachment = !stage && surface_router_.isActive() &&
-                                    surface_router_.options_.reconstruction_order == 2;
+        const bool rk2_attachment =
+            !stage && surface_router_.isActive() && surface_router_.options_.rk2Stages();
         router_.checkpoint_aquifer_session_ =
             stage && !surface_router_.subsurface_.nodeBeds().empty();
         require(!stage || own_sources || stage->meshOnly(),
@@ -3991,6 +3991,9 @@ std::string SWMMEngine::enableMaterialPairCheckpoint(bool outputs) {
                     ctx_.current_time == 0 &&
                     split_->material_pair->surface->ctx_.current_time == 0,
                 "Attach material checkpoints to a fresh bound pair only.");
+        require(ctx_.coupled_lid_nodes.empty(),
+                "Material pair checkpoints do not carry sealed-lid state (2D-coupled nodes with "
+                "SurDepth > 0).");
         auto& pair = *split_->material_pair;
         auto& peer = *pair.surface;
 #ifndef OPENSWMM_HAS_2D_HDF5_OUTPUT

@@ -464,7 +464,12 @@ Virtual junctions need no special casing and get the correct physics by
 construction: a virtual junction is spliced out of the mesh (§8.6.2),
 so it can never seed the venting sweep — a splice has no atmosphere
 contact — while contact still propagates across it, because cell chains
-span the splice.
+span the splice. Each cell reads its neighbors' flags and levels as they
+stood before the flag pass, so contact advances one cell per substep and
+the pass gives the same flags in any cell order, at any thread count and
+on a device backend (§8.9.1). Measured on the fifteen TPA decks of
+`test_fv_tpa_closure` on 2026-12-04, this left the binary output, the hot
+start file and the report unchanged from the earlier in-place pass.
 
 **Interaction with `FV_PRESSURIZED_IMPLICIT` (§8.4.4).** The pressurized
 branch (8-34) is the same linear closure the implicit solve exploits, so
@@ -1167,6 +1172,15 @@ diagram)*
 - The **bed** is taken from its exact per-cell gradient rather than a limited
   one. Depth at a face is then the difference of two separately
   reconstructed quantities, which is what keeps them consistent.
+- A cell **without a three-cell stencil** — the end cell of a chain (an
+  ordinary junction ends a chain; only a virtual junction is crossed), an
+  inactive cell, or a cell with a dry neighbor — is first order outright:
+  centred face states and no centred bed source. Keeping such a cell on the
+  second-order path with zeroed slopes gave it bed-extrapolated face depths
+  under a flat surface and a flat velocity, a scheme of neither order; at one
+  cell per conduit every cell is a chain end, and `FV_ORDER 2` then read a
+  larger error than `FV_ORDER 1` on a steady transcritical bump while the
+  choice of `FV_LIMITER` changed nothing.
 
 Because the two ends of a cell then see different reconstructed depths,
 the hydrostatic flux difference no longer cancels at rest by itself. A
@@ -1235,14 +1249,20 @@ maintained by the outflow scaling (8-26): the donor cell is the binding
 volume, and the scaled flux delivers exactly its remaining volume
 rather than overdrawing it, on both sides of the face at once. Under
 second-order reconstruction, any cell whose three-cell stencil contains
-a dry cell falls back to first order — its slopes are zeroed — which
-keeps the front positive and monotone.
+a dry cell is first order for that substep — centred face states and no
+centred bed source, not merely zeroed slopes — which keeps the front
+positive and monotone. A thin film beside the front left on the
+second-order face path took a bed source its faces did not balance and
+accelerated without bound on a sloping bank.
 
 **Interaction with work-list compaction.** With `FV_COMPACTION YES`
 the solver skips faces whose two sides are both dry. The active set is
 seeded from every cell holding water or momentum, plus every cell whose
 boundary node stands above the conduit invert at that end (a dry pipe
-hanging off a full manhole must be evaluated), and is then grown by one
+hanging off a full manhole must be evaluated) or is fed by a lateral
+inflow or a structure (a dry junction receiving inflow rises before the
+next rebuild, and its node solve sends that water into its conduits),
+and is then grown by one
 cell per level for eight levels — the rebuild interval — so a stale
 list remains conservative for exactly the eight substeps it is held.
 Every skipped face is one the full evaluation would give an exactly
@@ -1269,7 +1289,12 @@ banks wet, the correct projection depends on a regime the input file
 does not state (level pool, normal depth, or a linear hydraulic grade
 line), and on a level conduit the average is the correct cell mean of a
 discontinuity — overriding it was measured to move a dam-break initial
-front half a cell downstream. The volume actually seeded is published
+front half a cell downstream. A conduit whose end nodes are both dry
+is seeded dry: SWMM floors the initial link depth at 10<sup>-4</sup> ft,
+which the dynamic wave carries harmlessly, but laid into the cells that
+floor is water, a film that sits at rest on a level dry bed (on the
+SWASHES Ritter dam break it read as a front 84 stations ahead of the
+analytic one). The volume actually seeded is published
 back to the link before the mass balance opens, so the run's
 initial-storage ledger matches the state the solver integrates.
 
@@ -2068,14 +2093,19 @@ flows and outfall stages are evaluated once per routing step and held
 across its substeps. A model whose structures need the substep cadence
 should stay on the CPU solver.
 
-Outside the plugin's scope are `FV_ORDER 2`, `FV_TIME_INTEGRATION RK2`,
-the TPA pressure closure, unsteady friction, `FV_PRESSURIZED_IMPLICIT`,
+The plugin integrates both pressure closures, the slot and TPA (§8.4.5).
+Outside its scope are `FV_ORDER 2`, `FV_TIME_INTEGRATION RK2`,
+unsteady friction, `FV_PRESSURIZED_IMPLICIT`,
 advected species, quality routed on the accepted-water ledger, conduit
 evaporation and seepage, `FV_CFL_CENSUS_INTERVAL` above 1, the node
 feedback bound and the `LINK_STEPS` record. A model that uses one of
-them still runs on the CPU solver, and the engine says which item it
-was: in a report warning for an option, on the console for the rest. The same happens when the plugin is not installed,
-was built for a different engine, or reports no device. The
+them still runs on the CPU solver, and a report warning, which also
+reaches a client's warning callback, names every such option at once.
+Conduit evaporation, seepage, quality on the ledger and the `LINK_STEPS`
+record send each routing step to the CPU loop as it comes; a warning at
+the end of the run counts those steps and names the first cause. The
+same warning names the reason when the plugin is not installed, was built
+for a different engine, or reports no device. The
 `FV Solver Statistics` block of the report names the backend that ran.
 
 On the OpenMP backend the plugin reproduces the CPU solver bit for bit
@@ -2097,8 +2127,8 @@ the step control or a defect in the surcharged path on the device has
 not been separated, which is why the backend is marked experimental.
 
 `swmm_backend_info` reports whether a backend can be used on the machine
-and `swmm_fv_device_supported` whether a model's options are in scope,
-so a client can say both before a run.
+and `swmm_fv_device_supported` whether a model is in scope, naming every
+item outside it, so a client can say both before a run.
 
 ## 8.10 Choosing between dynamic wave and finite volume
 

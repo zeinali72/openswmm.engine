@@ -165,7 +165,7 @@ int dwThreads(int requested, int n_conduits, std::vector<std::string>* warnings)
 /**
  * @brief Resolve a 2D marcher team request using core and triangle-count heuristics.
  *
- * Exactly requested=0 applies the macOS performance-core-minus-two cap before the mesh test.
+ * Exactly requested=0 caps the team at the macOS performance-core count before the mesh test.
  * Positive requests reduced by the mesh test append a diagnostic. Negative requests skip the
  * auto-only core cap.
  *
@@ -194,6 +194,24 @@ constexpr int kMinObjectsPerParallelPass = 16384;
  *     keep every reduction serial and in index order, so their results do not depend on it.
  */
 int perObjectThreads(int option_threads, int n) noexcept;
+
+/**
+ * @brief Thread count for compiling a model's distinct cross sections while it loads.
+ *
+ * Loading is not the run: even at the default THREADS 1 the load uses half of the cores, so a
+ * model of many distinct sections does not wait on one core. Each section compiles on its own,
+ * so the compiled sections do not depend on the team.
+ *
+ * @param[in] option_threads The model's THREADS option, as read from the file (not yet lowered
+ *     by resolveRequested()).
+ * @param[in] n Distinct sections to compile.
+ * @return 1 for fewer than two sections, inside an active parallel region, or without
+ *     SWMM_USE_OPENMP. Otherwise, never more than n: the OpenMP maximum for a nonpositive
+ *     option; for a positive one, the larger of the option (at most maxExplicitThreads()) and
+ *     half of the cores (perfCores(), or logicalCpus() where that is zero) left after
+ *     hostReservedThreads(), that half within the OpenMP maximum and at least 1.
+ */
+int sectionCompileThreads(int option_threads, int n) noexcept;
 
 } // namespace threadinfo
 } // namespace openswmm

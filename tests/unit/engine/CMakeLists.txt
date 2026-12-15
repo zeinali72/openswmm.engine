@@ -110,6 +110,10 @@ target_compile_definitions(test_engine_semi_implicit_continuity PRIVATE
 add_gtest_unit(test_engine_si_structure_laws test_si_structure_laws.cpp)
 target_compile_definitions(test_engine_si_structure_laws PRIVATE
     SI_STRUCTURE_LAWS_OUT_DIR="${PROJECT_SOURCE_DIR}/tests/unit/engine/data/si_structure_laws_out")
+# Side-orifice crown-transition linear fade-out blend (USEPA SWMM #248): legacy + v6 parity.
+add_gtest_unit(test_engine_side_orifice_crown_transition test_side_orifice_crown_transition.cpp)
+target_compile_definitions(test_engine_side_orifice_crown_transition PRIVATE
+    SIDE_ORIFICE_TEST_OUT_DIR="${CMAKE_CURRENT_BINARY_DIR}/side_orifice_crown_transition_out")
 # NOTE: Files are created as stubs initially. Implement when the corresponding
 #       engine component is written (see MASTER_IMPLEMENTATION_PLAN.md phases).
 
@@ -152,6 +156,14 @@ add_gtest_unit(test_engine_pathresolver      test_pathresolver.cpp)
 add_gtest_unit(test_engine_inp_writer_relative_paths test_inp_writer_relative_paths.cpp)
 add_gtest_unit(test_engine_inp_writer_saveas_paths test_inp_writer_saveas_paths.cpp)
 add_gtest_unit(test_engine_inp_writer_roundtrip test_inp_writer_roundtrip.cpp)
+# Storage footprints in [POLYGONS] (EPA SWMM 5.2.4 GUI layout), read, written, edited, and carried
+# by the GeoPackage and HDF5 containers when both are built.
+add_gtest_unit(test_engine_storage_polygons test_storage_polygons.cpp)
+if(OPENSWMM_WITH_GEOPACKAGE AND OPENSWMM_WITH_HDF5)
+    target_compile_definitions(test_engine_storage_polygons PRIVATE OPENSWMM_TEST_CONTAINERS=1)
+    # SQLite (through openswmm_geopackage) counts the rows of the footprint layer.
+    target_link_libraries(test_engine_storage_polygons PRIVATE openswmm_geopackage)
+endif()
 add_gtest_unit(test_engine_ui_file_io_roundtrip test_ui_file_io_roundtrip.cpp)
 add_gtest_unit(test_engine_inp_writer_atomic test_inp_writer_atomic.cpp)
 add_gtest_unit(test_engine_filled_circular_offset_api test_filled_circular_offset_api.cpp)
@@ -199,6 +211,11 @@ add_gtest_unit(test_engine_report
 # OpenSWMM 6.0 takes openswmm-legacy's dynamic-wave variable steps; the [INFLOWS] Mfactor column
 # converts a MASS rate only (legacy inflow_readExtInflow).
 add_gtest_unit(test_engine_dw_variable_step_parity test_dw_variable_step_parity.cpp)
+add_gtest_unit(test_engine_slot_variable_step_surcharged test_slot_variable_step_surcharged.cpp)
+target_compile_definitions(test_engine_slot_variable_step_surcharged PRIVATE
+    SLOT_VARSTEP_TEST_OUT_DIR="${CMAKE_CURRENT_BINARY_DIR}/slot_variable_step_surcharged_out"
+    SLOT_VARSTEP_TEST_DATA_DIR="${PROJECT_SOURCE_DIR}/tests"
+    $<$<BOOL:${OPENSWMM_BUILD_2D}>:SLOT_VARSTEP_HAS_2D=1>)
 add_gtest_unit(test_engine_ard
     test_ard_transport.cpp
     test_ard_dispersion.cpp
@@ -285,6 +302,10 @@ add_gtest_unit(test_engine_climate
 # open, run and write its .rpt/.out. Windows' narrow file APIs decode in the
 # ANSI code page, so every engine open goes through core/FileIO.hpp.
 add_gtest_unit(test_engine_utf8_paths        test_utf8_paths.cpp)
+# Checkpoint and trace files are created through io::fopen_write, which never leaves
+# them world-writable (CodeQL cpp/world-writable-file-creation) and keeps the "w"/"wbx"
+# semantics the writers rely on.
+add_gtest_unit(test_engine_file_create_mode  test_file_create_mode.cpp)
 add_gtest_unit(test_engine_hotstart          test_hotstart.cpp)
 add_gtest_unit(test_engine_hotstart_save_failures test_hotstart_save_failures.cpp)
 add_gtest_unit(test_engine_restart_records test_restart_records.cpp)
@@ -338,6 +359,136 @@ if(OPENSWMM_FAST_XSECT_LOOKUP)
     target_compile_definitions(test_engine_xsect_kernels_parity
                                PRIVATE SWMM_XSECT_FAST_LOOKUP)
 endif()
+# Exact circular-arc/line boundary primitives (Green's theorem area/moment,
+# height queries, evalExact, and the polyline/bulge construction). Build-time
+# geometry compiler input for POLYGON sections — no FvGeometry/XsectEval
+# dependency, so it is a standalone target.
+add_gtest_unit(test_engine_xsect_boundary    test_xsect_boundary.cpp)
+# Piecewise-Chebyshev compression of an exact boundary: the numerical routines,
+# the coordinate map, and the two trap-setters guarding the critical-height
+# split and the sqrt-end stretch.
+add_gtest_unit(test_engine_cheb_section      test_cheb_section.cpp)
+# Batched evaluation of compiled sections (Phase 5B). Speed-only change, so
+# the whole safety argument is that it returns the SAME BITS as the scalar
+# accessors — asserted exactly, not to a tolerance, at dry / below-crown /
+# at-crown / above-crown depths across the shape catalog.
+add_gtest_unit(test_engine_cheb_section_batch test_cheb_section_batch.cpp)
+# Built-in shapes reconstructed as an exact boundary by LegacyShapeBoundary:
+# CIRCULAR/FORCE_MAIN as a true circle (what XSECT_GEOMETRY EXACT compiles),
+# and the 10 classic tabulated shapes from their own width table (which EXACT
+# leaves on their LEGACY tables: the rebuilt polyline is 2-8 % smaller than
+# the catalog shape). See the file header for the real bug this suite exists
+# to catch (a silently-declining boundary construction is indistinguishable
+# from LEGACY at full depth, invisible without a partial-depth check or a
+# full-network run).
+add_gtest_unit(test_engine_legacy_shape_boundary test_legacy_shape_boundary.cpp)
+# promptperf.md Phase C: PostParseResolver's POLYGON compiled-section dedup
+# key must cover every parameter chebsec::compile() actually takes, not just
+# (curve, scale) — see the file header for the is_open gap this pins.
+add_gtest_unit(test_engine_xsect_polygon_dedup test_xsect_polygon_dedup.cpp)
+# Phase 7: run-time cross-section change through swmm_link_set_polygon --
+# the CONSERVE_DEPTH/CONSERVE_VOLUME reconciliation, the FV-only refusal
+# (Gap D), boundary rejects, and the get_polygon round-trip.
+add_gtest_unit(test_engine_link_polygon_runtime test_link_polygon_runtime.cpp)
+target_compile_definitions(test_engine_link_polygon_runtime PRIVATE
+    OPENSWMM_FV_TEST_OUT_DIR="${PROJECT_SOURCE_DIR}/tests/output")
+# A POLYGON section and its XPOLYGON curve (scale, open flag, bulges) survive
+# swmm_model_write and the saved file reopens to the same boundaries and the
+# same binary results. Writes under tests/output/polygon_roundtrip.
+add_gtest_unit(test_engine_polygon_roundtrip test_polygon_roundtrip.cpp)
+target_compile_definitions(test_engine_polygon_roundtrip PRIVATE
+    OPENSWMM_FV_TEST_OUT_DIR="${PROJECT_SOURCE_DIR}/tests/output")
+# The curve API carries an XPOLYGON boundary's bulges (add/get/set vertices) and
+# the point calls keep the bulge column parallel.
+add_gtest_unit(test_engine_xpolygon_curve_api test_xpolygon_curve_api.cpp)
+# POLYGON sections through the link API: swmm_link_set_xsect with an XPOLYGON
+# curve on an opened model routes as the authored deck, the section boundary
+# calls carry bulges and the open flag, and a boundary installed without a
+# curve saves as <link>_XSECT and reopens. Writes under tests/output/polygon_link_api.
+add_gtest_unit(test_engine_polygon_link_api test_polygon_link_api.cpp)
+target_compile_definitions(test_engine_polygon_link_api PRIVATE
+    OPENSWMM_FV_TEST_OUT_DIR="${PROJECT_SOURCE_DIR}/tests/output")
+# CUSTOM sections through the link API: get/set carry the shape curve's table
+# index in geom2, a set on an opened model routes as the authored deck, and a
+# link handle of a tabulated shape answers at every depth before initialize.
+# Writes under tests/output/custom_xsect_api.
+add_gtest_unit(test_engine_custom_xsect_api test_custom_xsect_api.cpp)
+target_compile_definitions(test_engine_custom_xsect_api PRIVATE
+    OPENSWMM_FV_TEST_OUT_DIR="${PROJECT_SOURCE_DIR}/tests/output")
+
+# An open POLYGON channel is classified by its compiled boundary everywhere the
+# solver keys on open vs closed: Courant lengthening, the free surface the heat
+# and solute modules see, the section API. Writes under tests/output/polygon_open_channel.
+add_gtest_unit(test_engine_polygon_open_channel test_polygon_open_channel.cpp)
+target_compile_definitions(test_engine_polygon_open_channel PRIVATE
+    OPENSWMM_FV_TEST_OUT_DIR="${PROJECT_SOURCE_DIR}/tests/output")
+
+# Repeated run-time section changes reuse their slot in ctx.cheb_sections instead of
+# appending a section per call: an unshared section is overwritten in place
+# before the run, a change during an FV run takes a free slot and releases the old
+# one after the reconciliation, and leaving POLYGON frees the slot. Writes under
+# tests/output/polygon_section_growth.
+add_gtest_unit(test_engine_polygon_section_growth test_polygon_section_growth.cpp)
+target_compile_definitions(test_engine_polygon_section_growth PRIVATE
+    OPENSWMM_FV_TEST_OUT_DIR="${PROJECT_SOURCE_DIR}/tests/output")
+
+# The resolver compiles distinct sections on up to THREADS threads; the same deck opened with
+# THREADS 1, 4 and 0 must give the same sections. Writes under tests/output/section_compile_threads.
+add_gtest_unit(test_engine_section_compile_threads test_section_compile_threads.cpp)
+target_compile_definitions(test_engine_section_compile_threads PRIVATE
+    OPENSWMM_FV_TEST_OUT_DIR="${PROJECT_SOURCE_DIR}/tests/output")
+
+# An XPOLYGON data row is one vertex, X Y or X Y Bulge; any other count is an error
+# naming the curve and the row. Writes under tests/output/xpolygon_row_rule.
+add_gtest_unit(test_engine_xpolygon_row_rule test_xpolygon_row_rule.cpp)
+target_compile_definitions(test_engine_xpolygon_row_rule PRIVATE
+    OPENSWMM_FV_TEST_OUT_DIR="${PROJECT_SOURCE_DIR}/tests/output")
+
+# A POLYGON section that cannot be built is an error naming the link, the curve and
+# the reason; an unknown XSECT_GEOMETRY value is an error; the EXACT fallback has a
+# warning of its own. Writes under tests/output/polygon_diagnostics.
+add_gtest_unit(test_engine_polygon_diagnostics test_polygon_diagnostics.cpp)
+target_compile_definitions(test_engine_polygon_diagnostics PRIVATE
+    OPENSWMM_FV_TEST_OUT_DIR="${PROJECT_SOURCE_DIR}/tests/output")
+
+# The hydraulic checkpoint fingerprint covers a link's compiled section boundary, so a
+# checkpoint restores only into the same geometry. Writes under
+# tests/output/polygon_checkpoint.
+add_gtest_unit(test_engine_polygon_checkpoint test_polygon_checkpoint.cpp)
+target_compile_definitions(test_engine_polygon_checkpoint PRIVATE
+    OPENSWMM_FV_TEST_OUT_DIR="${PROJECT_SOURCE_DIR}/tests/output")
+
+# Property test: random polygons, arc sections and open channels that fromArcSpec accepts
+# compile (refused only for capacity), their area, width and perimeter match the exact
+# boundary integrals at generic depths, and y(A) returns a depth that carries A.
+add_gtest_unit(test_engine_cheb_section_property test_cheb_section_property.cpp)
+
+# XSECT_GEOMETRY EXACT against LEGACY on a circular network: the option engages,
+# results stay close, continuity holds, EXACT is deterministic. Writes under
+# tests/output/exact_geometry_run.
+add_gtest_unit(test_engine_exact_geometry_run test_exact_geometry_run.cpp)
+target_compile_definitions(test_engine_exact_geometry_run PRIVATE
+    OPENSWMM_FV_TEST_OUT_DIR="${PROJECT_SOURCE_DIR}/tests/output")
+# The saved-option case also reopens the model from a GeoPackage and an HDF5 container.
+if(OPENSWMM_WITH_GEOPACKAGE AND OPENSWMM_WITH_HDF5)
+    target_compile_definitions(test_engine_exact_geometry_run PRIVATE EXACT_RUN_HAS_CONTAINERS=1)
+endif()
+
+# The compiled inverse y(A) where an arc is tangent to the horizontal beside an open width
+# (rounded corners, a raised floor, a sagging roof) returns the depth that carries A.
+add_gtest_unit(test_engine_cheb_inverse_root_order test_cheb_inverse_root_order.cpp)
+
+# Simple arc sections whose area never falls compile: the monotone guard checks values.
+add_gtest_unit(test_engine_cheb_monotone_check test_cheb_monotone_check.cpp)
+
+# fromArcSpec tests arcs, not chords, for crossings; smooth joints stay accepted.
+add_gtest_unit(test_engine_xsect_arc_crossing test_xsect_arc_crossing.cpp)
+
+# XSECT_GEOMETRY through the generic options key API (round trip, refusal
+# after open). Writes its one-conduit model under tests/output/options_api.
+add_gtest_unit(test_engine_xsect_geometry_option test_xsect_geometry_option.cpp)
+target_compile_definitions(test_engine_xsect_geometry_option PRIVATE
+    OPENSWMM_FV_TEST_OUT_DIR="${PROJECT_SOURCE_DIR}/tests/output")
 # GUI editor round-trip getters/setters (pollutant units, aquifer ET pattern,
 # snowpack surfaces, inlet params/type, LID layers/type).
 add_gtest_unit(test_engine_editor_roundtrip_api test_editor_roundtrip_api.cpp)
@@ -372,6 +523,10 @@ add_gtest_unit(test_engine_fv_pressure_reference test_fv_pressure_reference.cpp)
 add_gtest_unit(test_engine_fv_nonlinear_pressure_storage test_fv_nonlinear_pressure_storage.cpp)
 add_gtest_unit(test_engine_fv_pressure_candidate_adapter test_fv_pressure_candidate_adapter.cpp)
 add_gtest_unit(test_engine_fv_implicit_reach test_fv_implicit_reach.cpp)
+# A run-time section change on a solver whose cells live on a device marcher pulls
+# them before the reconciliation and binds the grown mesh to the device afterwards
+# (a recording marcher plays the device).
+add_gtest_unit(test_engine_fv_device_geometry_refresh test_fv_device_geometry_refresh.cpp)
 add_gtest_unit(test_engine_native_gmres test_native_gmres.cpp)
 add_gtest_unit(test_engine_fv_implicit_network test_fv_implicit_network.cpp)
 add_gtest_unit(test_engine_fv_conduit_condensation test_fv_conduit_condensation.cpp)
@@ -445,13 +600,27 @@ target_compile_definitions(test_engine_groundwater PRIVATE
 )
 add_gtest_unit(test_engine_routing          test_routing.cpp)
 add_gtest_unit(test_engine_checkpoint       test_engine_checkpoint.cpp)
-# This executable bundles hundreds of complete checkpoint/continuation runs.
-# Keep its aggregate budget separate from CTest's shorter per-suite CI default.
-set_tests_properties(test_engine_checkpoint PROPERTIES TIMEOUT 3600)
+# This executable bundles hundreds of complete checkpoint/continuation runs, up to an hour on a
+# slow CI runner. Google Test sharding runs it as two tests that take alternate cases, each with
+# its own budget, separate from CTest's shorter per-suite CI default. Each half writes to its own
+# folder, so CTest may run both at once. The second half repeats add_gtest_unit's test settings.
+add_test(
+    NAME    test_engine_checkpoint_2
+    COMMAND $<TARGET_FILE:test_engine_checkpoint>
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/data
+)
+set_tests_properties(test_engine_checkpoint_2 PROPERTIES
+    LABELS "unit"
+    ENVIRONMENT "OPENSWMM_2D_BACKEND=cpu")
+set_property(TEST test_engine_checkpoint APPEND PROPERTY ENVIRONMENT
+    "GTEST_TOTAL_SHARDS=2" "GTEST_SHARD_INDEX=0")
+set_property(TEST test_engine_checkpoint_2 APPEND PROPERTY ENVIRONMENT
+    "GTEST_TOTAL_SHARDS=2" "GTEST_SHARD_INDEX=1")
+set_tests_properties(test_engine_checkpoint test_engine_checkpoint_2 PROPERTIES TIMEOUT 3600)
 if(MSVC)
     # An MSVC Debug build runs these two cases in about 40 and 50 minutes (5 and 8 minutes on
     # Linux), which puts the whole executable past two hours. The other platforms run them.
-    set_property(TEST test_engine_checkpoint APPEND PROPERTY ENVIRONMENT
+    set_property(TEST test_engine_checkpoint test_engine_checkpoint_2 APPEND PROPERTY ENVIRONMENT
         "GTEST_FILTER=-EngineCheckpoint.SpatialSourcesOwnGraphsDeliverWetWeatherAndContinueVariableEngineSteps:EngineCheckpoint.CombinedOutputContinuesPairedHistoriesAndVectorRichardsBackwater")
 endif()
 target_compile_definitions(test_engine_routing PRIVATE
@@ -733,7 +902,13 @@ if(OPENSWMM_BUILD_2D AND OPENSWMM_2D_HDF5_OUTPUT)
     find_program(OPENSWMM_SPLIT_H5DIFF NAMES h5diff)
     set_tests_properties(test_engine_split PROPERTIES FIXTURES_SETUP engine_split)
     if(OPENSWMM_SPLIT_H5DIFF)
+        set(_split_json_cases)
+        if(OPENSWMM_WITH_HYDROCOUPLE)
+            # JSON split packets are compiled only into HydroCouple builds (SplitPacket.cpp).
+            set(_split_json_cases SealedLidRecapsAlikeThroughJsonPackets)
+        endif()
         foreach(_case DrainingSurface SpillingNetwork PerStepExchange VariableRouting DrySurface
+                      SealedLidBlowsOutAlike SealedLidRecapsAlike ${_split_json_cases}
                       EarlyFinishFlushesPendingBatch CompetingWithdrawals
                       OutfallDischarge OutfallWithdrawal OutfallFlapGate OutfallOverlap
                       OutfallSpreadRelaxation OutfallMixedNodeExchange OutfallEarlyFinish
@@ -810,10 +985,10 @@ set_tests_properties(test_engine_2d_surface PROPERTIES
 
 endif()
 
-# Numeric end-to-end gates require the actual OpenMP plugin, exercise both
-# closures and compare every 2D continuity term against the CPU reference.
-if(OPENSWMM_BUILD_2D AND TARGET openswmm_gpu_omp)
-    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+# The generated variants of the complete example (VFR closure, an outfall cell, a mixed mesh)
+# are written for every 2D build: a plugin backend without the OpenMP target (CUDA) runs the same
+# continuity cases by hand (plan WINDOWS_CUDA_FOLLOWUP_2026-12-01, W2).
+if(OPENSWMM_BUILD_2D)
     file(READ ${PROJECT_SOURCE_DIR}/examples/2d_complete_example.inp _omp_vfr_inp)
     string(REPLACE "[2D_OPTIONS]" "[2D_OPTIONS]\nCELL_CLOSURE           VFR"
            _omp_vfr_inp "${_omp_vfr_inp}")
@@ -840,12 +1015,18 @@ if(OPENSWMM_BUILD_2D AND TARGET openswmm_gpu_omp)
         message(FATAL_ERROR "The mixed-mesh variant of 2d_complete_example.inp was not produced")
     endif()
     file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/2d_complete_example_quad.inp "${_omp_quad_inp}")
+endif()
+
+# Numeric end-to-end gates require the actual OpenMP plugin, exercise both
+# closures and compare every 2D continuity term against the CPU reference.
+if(OPENSWMM_BUILD_2D AND TARGET openswmm_gpu_omp)
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
     # The species cases add transport rows (--quality): a decaying pollutant with a rain
     # concentration, water age and dispersion. Their binary output and quality continuity
     # tables must match the CPU run exactly.
     foreach(_case default vfr evaporation outfall dw dw_vfr swe swe_vfr quad quad_dw quad_swe
                   swe_o2 quad_swe_o2 species species_dw species_swe species_quad_swe_o2
-                  reactions reactions_swe)
+                  reactions reactions_swe species_outfall)
         set(_input "${PROJECT_SOURCE_DIR}/examples/2d_complete_example.inp")
         set(_extra)
         if(_case STREQUAL "vfr")
@@ -880,6 +1061,11 @@ if(OPENSWMM_BUILD_2D AND TARGET openswmm_gpu_omp)
             set(_extra --momentum FULL_SWE --option "RECONSTRUCTION_ORDER 2"
                 --option "CELL_CLOSURE VFR")
         elseif(_case STREQUAL "species")
+            set(_extra --quality)
+        elseif(_case STREQUAL "species_outfall")
+            # Plan R1.1: the outfall cell is pinned and its species masses are edited on the host
+            # every routing step; the device must take them with the water.
+            set(_input "${CMAKE_CURRENT_BINARY_DIR}/2d_complete_example_outfall.inp")
             set(_extra --quality)
         elseif(_case STREQUAL "species_dw")
             set(_extra --quality --momentum DIFFUSIVE_WAVE)
@@ -1000,10 +1186,182 @@ if(OPENSWMM_BUILD_GPU_PLUGIN AND OPENSWMM_GPU_BACKEND STREQUAL "omp" AND TARGET 
             --plugin-dir $<TARGET_FILE_DIR:openswmm_gpu_omp>
             --input ${_fv_device_agree_pass}
             --option FV_ORDER=2
-            --expect-refusal "FV_ORDER 2 is outside its scope"
+            --expect-refusal "outside its scope: FV_ORDER 2"
             --output ${CMAKE_CURRENT_BINARY_DIR}/fv_device_refuses_order2)
     set_tests_properties(test_engine_fv_device_refuses_order2 PROPERTIES
         LABELS "unit;gpu;parity" TIMEOUT 400)
+    # FV_PRESSURE_CLOSURE TPA: a filling front entering the regime (it also rejects substeps), a
+    # sealed apex holding a sub-atmospheric column, a tall sealed three-way apex (a solved
+    # junction, a force main) whose column separates, and the pressurized slot decks run under
+    # TPA. Each changes its result against SLOT.
+    set(_fv_device_tpa_filling_surge "${_fv_device_own}/tpa_filling_surge.inp")
+    set(_fv_device_tpa_siphon_apex "${_fv_device_own}/tpa_siphon_apex_drain.inp")
+    set(_fv_device_tpa_tall_siphon_tee "${_fv_device_own}/tpa_tall_siphon_tee.inp")
+    foreach(_case tpa_filling_surge tpa_siphon_apex tpa_tall_siphon_tee)
+        add_test(NAME test_engine_fv_device_${_case}_t1
+            COMMAND ${Python3_EXECUTABLE}
+                ${PROJECT_SOURCE_DIR}/tests/gpu/check_fv_device_identity.py
+                --engine $<TARGET_FILE:openswmm>
+                --plugin-dir $<TARGET_FILE_DIR:openswmm_gpu_omp>
+                --input ${_fv_device_${_case}}
+                --threads 1
+                --output ${CMAKE_CURRENT_BINARY_DIR}/fv_device_${_case}_t1)
+        set_tests_properties(test_engine_fv_device_${_case}_t1 PROPERTIES
+            LABELS "unit;gpu;parity" TIMEOUT 400)
+    endforeach()
+    foreach(_case surcharged_tee transmission_main valve_closure)
+        add_test(NAME test_engine_fv_device_${_case}_tpa_t1
+            COMMAND ${Python3_EXECUTABLE}
+                ${PROJECT_SOURCE_DIR}/tests/gpu/check_fv_device_identity.py
+                --engine $<TARGET_FILE:openswmm>
+                --plugin-dir $<TARGET_FILE_DIR:openswmm_gpu_omp>
+                --input ${_fv_device_${_case}}
+                --option FV_PRESSURE_CLOSURE=TPA
+                --threads 1
+                --output ${CMAKE_CURRENT_BINARY_DIR}/fv_device_${_case}_tpa_t1)
+        set_tests_properties(test_engine_fv_device_${_case}_tpa_t1 PROPERTIES
+            LABELS "unit;gpu;parity" TIMEOUT 400)
+    endforeach()
+    add_test(NAME test_engine_fv_device_tpa_siphon_apex_t4
+        COMMAND ${Python3_EXECUTABLE}
+            ${PROJECT_SOURCE_DIR}/tests/gpu/check_fv_device_identity.py
+            --engine $<TARGET_FILE:openswmm>
+            --plugin-dir $<TARGET_FILE_DIR:openswmm_gpu_omp>
+            --input ${_fv_device_tpa_siphon_apex}
+            --threads 4
+            --output ${CMAKE_CURRENT_BINARY_DIR}/fv_device_tpa_siphon_apex_t4)
+    set_tests_properties(test_engine_fv_device_tpa_siphon_apex_t4 PROPERTIES
+        LABELS "unit;gpu;parity" TIMEOUT 600 RUN_SERIAL TRUE)
+    # Every other routing step on the CPU loop: the TPA entry refresh moves between the device
+    # and the host with the cells.
+    add_test(NAME test_engine_fv_device_tpa_siphon_apex_alternate
+        COMMAND ${Python3_EXECUTABLE}
+            ${PROJECT_SOURCE_DIR}/tests/gpu/check_fv_device_identity.py
+            --engine $<TARGET_FILE:openswmm>
+            --plugin-dir $<TARGET_FILE_DIR:openswmm_gpu_omp>
+            --input ${_fv_device_tpa_siphon_apex}
+            --threads 1
+            --device-env OPENSWMM_FV_DEVICE_ALTERNATE=1
+            --output ${CMAKE_CURRENT_BINARY_DIR}/fv_device_tpa_siphon_apex_alternate)
+    set_tests_properties(test_engine_fv_device_tpa_siphon_apex_alternate PROPERTIES
+        LABELS "unit;gpu;parity" TIMEOUT 400)
+endif()
+
+# Classic dynamic wave device backend (hydraulics/dw/gpu): DW_BACKEND OMP runs the Picard loop and
+# the Courant step search on the plugin, and must reproduce the CPU solver bit for bit (binary
+# output, end-of-run hot start, report) at one thread and at several, and must name what it does
+# not support and leave it to the CPU solver.
+if(OPENSWMM_BUILD_GPU_PLUGIN AND OPENSWMM_GPU_BACKEND STREQUAL "omp" AND TARGET openswmm
+        AND TARGET openswmm_gpu_omp)
+    add_gtest_unit(test_engine_dw_device_runtime test_dw_device_runtime.cpp)
+    add_dependencies(test_engine_dw_device_runtime openswmm_gpu_omp)
+    target_compile_definitions(test_engine_dw_device_runtime PRIVATE
+        OPENSWMM_DW_CHECKPOINT="${CMAKE_CURRENT_BINARY_DIR}/dw_device_runtime.chk")
+    set_tests_properties(test_engine_dw_device_runtime PROPERTIES
+        LABELS "unit;gpu;parity" TIMEOUT 300
+        FAIL_REGULAR_EXPRESSION "openswmm DW"
+        ENVIRONMENT "OPENSWMM_GPU_PLUGIN_PATH=$<TARGET_FILE_DIR:openswmm_gpu_omp>;OPENSWMM_DW_BACKEND=;OPENSWMM_DW_DIAGNOSTICS=;OPENSWMM_2D_BACKEND=cpu")
+    set(_dw_device_geometry_us
+        "${CMAKE_CURRENT_SOURCE_DIR}/data/dw_device/geometry_us.inp")
+    set(_dw_device_geometry_si
+        "${CMAKE_CURRENT_SOURCE_DIR}/data/dw_device/geometry_si.inp")
+    set(_dw_device_rapid_fill "${CMAKE_CURRENT_SOURCE_DIR}/data/slot_rapid_fill/rapid_fill.inp")
+    set(_dw_device_slot_surcharge "${PROJECT_SOURCE_DIR}/tests/regression/data/slot_surcharge.inp")
+    set(_dw_device_si_dw_quality "${PROJECT_SOURCE_DIR}/tests/parity/corpus/decks/si_dw_quality.inp")
+    set(_dw_device_b8_aq_probe "${PROJECT_SOURCE_DIR}/python/tests/legacy/output/b8_aq_probe.inp")
+    # SAVE HOTSTART refuses a heat transport run outside a native checkpoint.
+    set(_dw_device_si_dw_quality_args --option HEAT_TRANSPORT=NO)
+    foreach(_case geometry_us geometry_si rapid_fill slot_surcharge si_dw_quality b8_aq_probe)
+        add_test(NAME test_engine_dw_device_${_case}_t1
+            COMMAND ${Python3_EXECUTABLE}
+                ${PROJECT_SOURCE_DIR}/tests/gpu/check_dw_device_identity.py
+                --engine $<TARGET_FILE:openswmm>
+                --plugin-dir $<TARGET_FILE_DIR:openswmm_gpu_omp>
+                --input ${_dw_device_${_case}}
+                --threads 1
+                ${_dw_device_${_case}_args}
+                --output ${CMAKE_CURRENT_BINARY_DIR}/dw_device_${_case}_t1)
+        set_tests_properties(test_engine_dw_device_${_case}_t1 PROPERTIES
+            LABELS "unit;gpu;parity" TIMEOUT 300)
+    endforeach()
+    # Several threads: the kernels write only the element they are called with, and the one
+    # reduction counts nodes, so the result may not depend on the thread count.
+    foreach(_case geometry_us geometry_si rapid_fill slot_surcharge)
+        add_test(NAME test_engine_dw_device_${_case}_t4
+            COMMAND ${Python3_EXECUTABLE}
+                ${PROJECT_SOURCE_DIR}/tests/gpu/check_dw_device_identity.py
+                --engine $<TARGET_FILE:openswmm>
+                --plugin-dir $<TARGET_FILE_DIR:openswmm_gpu_omp>
+                --input ${_dw_device_${_case}}
+                --threads 4
+                --output ${CMAKE_CURRENT_BINARY_DIR}/dw_device_${_case}_t4)
+        set_tests_properties(test_engine_dw_device_${_case}_t4 PROPERTIES
+            LABELS "unit;gpu;parity" TIMEOUT 300 RUN_SERIAL TRUE)
+    endforeach()
+    # A 30 s routing step with VARIABLE_STEP, so the Courant step governs most steps and its
+    # critical element is tallied in the report.
+    set(_dw_device_rapid_fill_courant_args --option REPORT_STEP=00:00:30 --expect-pressure)
+    foreach(_case geometry_us geometry_si rapid_fill slot_surcharge)
+        add_test(NAME test_engine_dw_device_${_case}_courant_t4
+            COMMAND ${Python3_EXECUTABLE}
+                ${PROJECT_SOURCE_DIR}/tests/gpu/check_dw_device_identity.py
+                --engine $<TARGET_FILE:openswmm>
+                --plugin-dir $<TARGET_FILE_DIR:openswmm_gpu_omp>
+                --input ${_dw_device_${_case}}
+                --threads 4
+                --option ROUTING_STEP=30
+                --option VARIABLE_STEP=0.75
+                ${_dw_device_${_case}_courant_args}
+                --output ${CMAKE_CURRENT_BINARY_DIR}/dw_device_${_case}_courant_t4)
+        set_tests_properties(test_engine_dw_device_${_case}_courant_t4 PROPERTIES
+            LABELS "unit;gpu;parity" TIMEOUT 300 RUN_SERIAL TRUE)
+    endforeach()
+    # State the host changes between routing steps: a hot start saved at 01:30 and a second run
+    # restarted from it, and control rules that close and reopen conduits during the run.
+    add_test(NAME test_engine_dw_device_geometry_si_hotstart_restart_t1
+        COMMAND ${Python3_EXECUTABLE}
+            ${PROJECT_SOURCE_DIR}/tests/gpu/check_dw_device_identity.py
+            --engine $<TARGET_FILE:openswmm>
+            --plugin-dir $<TARGET_FILE_DIR:openswmm_gpu_omp>
+            --input ${_dw_device_geometry_si}
+            --threads 1
+            --hotstart-restart "01/01/2024 01:30:00"
+            --report-all
+            --output ${CMAKE_CURRENT_BINARY_DIR}/dw_device_geometry_si_hotstart_restart_t1)
+    add_test(NAME test_engine_dw_device_geometry_us_controls_t1
+        COMMAND ${Python3_EXECUTABLE}
+            ${PROJECT_SOURCE_DIR}/tests/gpu/check_dw_device_identity.py
+            --engine $<TARGET_FILE:openswmm>
+            --plugin-dir $<TARGET_FILE_DIR:openswmm_gpu_omp>
+            --input ${_dw_device_geometry_us}
+            --threads 1
+            --append ${CMAKE_CURRENT_SOURCE_DIR}/data/dw_device/geometry_us_controls.txt
+            --report-all
+            --output ${CMAKE_CURRENT_BINARY_DIR}/dw_device_geometry_us_controls_t1)
+    set_tests_properties(test_engine_dw_device_geometry_si_hotstart_restart_t1
+        test_engine_dw_device_geometry_us_controls_t1 PROPERTIES
+        LABELS "unit;gpu;parity" TIMEOUT 300)
+    add_test(NAME test_engine_dw_device_refuses_exact
+        COMMAND ${Python3_EXECUTABLE}
+            ${PROJECT_SOURCE_DIR}/tests/gpu/check_dw_device_identity.py
+            --engine $<TARGET_FILE:openswmm>
+            --plugin-dir $<TARGET_FILE_DIR:openswmm_gpu_omp>
+            --input ${_dw_device_geometry_us}
+            --option XSECT_GEOMETRY=EXACT
+            --expect-refusal "XSECT_GEOMETRY is not LEGACY"
+            --output ${CMAKE_CURRENT_BINARY_DIR}/dw_device_refuses_exact)
+    set_tests_properties(test_engine_dw_device_refuses_exact PROPERTIES
+        LABELS "unit;gpu;parity" TIMEOUT 300)
+    add_test(NAME test_engine_dw_device_refuses_example1
+        COMMAND ${Python3_EXECUTABLE}
+            ${PROJECT_SOURCE_DIR}/tests/gpu/check_dw_device_identity.py
+            --engine $<TARGET_FILE:openswmm>
+            --plugin-dir $<TARGET_FILE_DIR:openswmm_gpu_omp>
+            --input ${PROJECT_SOURCE_DIR}/tests/regression/data/Example1.inp
+            --expect-refusal "outside its scope: conduit C1 is not CIRCULAR or RECT_CLOSED"
+            --output ${CMAKE_CURRENT_BINARY_DIR}/dw_device_refuses_example1)
+    set_tests_properties(test_engine_dw_device_refuses_example1 PROPERTIES
+        LABELS "unit;gpu;parity" TIMEOUT 300)
 endif()
 
 # InpWriter [2D_*] emission — end-to-end through the public C API (open a
@@ -1075,6 +1433,10 @@ if(OPENSWMM_BUILD_2D)
     # discharge must reach the 2D mesh (it read nodes.outflow≈0 before the fix)
     # and both the 2D and 1D continuity ledgers must close.
     add_gtest_unit(test_engine_2d_outfall_coupling test_2d_outfall_coupling.cpp)
+    # [2D_SUBCATCHMENT_CELL_MAP]: roofs cut out of the mesh as holes deliver straight to the
+    # cells around the hole (no outfall, junction or conduit per roof); equals the outfall
+    # path's delivered volume and storage.
+    add_gtest_unit(test_engine_2d_subcatch_cell_map test_2d_subcatch_cell_map.cpp)
     # Two-way 1D↔2D JUNCTION coupling regression — a coupled junction must
     # surcharge above its crown to spill onto the 2D mesh and recapture ponded
     # surface water through its inlet (both blocked when ponded_area was zeroed).
@@ -1103,6 +1465,28 @@ if(OPENSWMM_BUILD_2D)
     add_gtest_unit(test_engine_2d_inertial_marcher test_2d_inertial_marcher.cpp)
     add_gtest_unit(test_engine_2d_cpu_correctness test_2d_cpu_correctness.cpp)
     add_gtest_unit(test_engine_2d_swe_reconstruction test_2d_swe_reconstruction.cpp)
+    # RECONSTRUCTION_ORDER 2 lake at rest on walled strips (#228): the wall faces take the
+    # Barth-Jespersen bound.
+    add_gtest_unit(test_engine_2d_lake_at_rest_order2 test_2d_lake_at_rest_order2.cpp)
+    # ORDER2_TIME_SCHEME HANCOCK: the key, its writers, the capability bit and its refusals.
+    add_gtest_unit(test_engine_2d_order2_hancock test_2d_order2_hancock.cpp)
+    # The results-file test reads the scheme's root attribute back; without the 2D HDF5
+    # writer it is not built.
+    if(OPENSWMM_2D_HDF5_OUTPUT)
+        target_compile_definitions(test_engine_2d_order2_hancock PRIVATE
+            OPENSWMM_ORDER2_RESULTS_FILE_TEST)
+        if(TARGET hdf5::hdf5-shared)
+            target_link_libraries(test_engine_2d_order2_hancock PRIVATE hdf5::hdf5-shared)
+        elseif(TARGET hdf5::hdf5-static)
+            target_link_libraries(test_engine_2d_order2_hancock PRIVATE hdf5::hdf5-static)
+        else()
+            if(NOT HDF5_FOUND)
+                find_package(HDF5 REQUIRED COMPONENTS C)
+            endif()
+            target_link_libraries(test_engine_2d_order2_hancock PRIVATE ${HDF5_C_LIBRARIES})
+            target_include_directories(test_engine_2d_order2_hancock PRIVATE ${HDF5_INCLUDE_DIRS})
+        endif()
+    endif()
     add_gtest_unit(test_engine_2d_momentum_physics test_2d_momentum_physics.cpp)
     # Tiered LTS gates: exact conservation at every tier count through a
     # multiscale dam-break, K-tier ≈ global-dt equivalence, and the
@@ -1159,6 +1543,28 @@ if(OPENSWMM_BUILD_2D)
     # rederivation, conductance sign + FD parity.
     add_gtest_unit(test_engine_2d_windowless_coupling
                    test_2d_windowless_coupling.cpp)
+    # Sealed lids (SurDepth on a 2D-coupled node): no ponding or exchange while sealed, the
+    # blowout at rim + SurDepth, the blowout duration, DW and FV routing.
+    add_gtest_unit(test_engine_2d_sealed_lid_blowout test_2d_sealed_lid_blowout.cpp)
+    target_compile_definitions(test_engine_2d_sealed_lid_blowout PRIVATE
+        OPENSWMM_SEALED_LID_TEST_OUT_DIR="${PROJECT_SOURCE_DIR}/tests/output")
+    # The results-file tests need the 2D HDF5 writer; without it they skip.
+    if(OPENSWMM_2D_HDF5_OUTPUT)
+        target_compile_definitions(test_engine_2d_sealed_lid_blowout PRIVATE
+            OPENSWMM_SEALED_LID_RESULTS_FILE_TESTS)
+    endif()
+    # Reads the coupling_node_lid_state series back from the 2D results file.
+    if(TARGET hdf5::hdf5-shared)
+        target_link_libraries(test_engine_2d_sealed_lid_blowout PRIVATE hdf5::hdf5-shared)
+    elseif(TARGET hdf5::hdf5-static)
+        target_link_libraries(test_engine_2d_sealed_lid_blowout PRIVATE hdf5::hdf5-static)
+    else()
+        if(NOT HDF5_FOUND)
+            find_package(HDF5 REQUIRED COMPONENTS C)
+        endif()
+        target_link_libraries(test_engine_2d_sealed_lid_blowout PRIVATE ${HDF5_C_LIBRARIES})
+        target_include_directories(test_engine_2d_sealed_lid_blowout PRIVATE ${HDF5_INCLUDE_DIRS})
+    endif()
     # Track I — per-cell 2D infiltration (plan §5.5, D-I1…D-I6). Unit gates
     # over Infil2D itself: the SI⇄ft/project-unit adapter (anchored on
     # hand-computed SI values, not on a re-derivation of the adapter), the
@@ -1396,6 +1802,14 @@ add_gtest_unit(test_engine_fv_analytic test_fv_solver_analytic.cpp)
 # coupling and continuity, mixed-flow filling bore vs. Rankine–Hugoniot,
 # compaction results-transparency, and the scalar-transport contracts.
 add_gtest_unit(test_engine_fv_network test_fv_solver_network.cpp)
+# Plan test 22: a POLYGON cross-section routed through a full FV network run,
+# compared against the built-in CIRCULAR conduit it replaces. The only test
+# that exercises POLYGON through the whole input path ([CURVES] parsing ->
+# fromArcSpec -> compile() -> PostParseResolver -> mesh -> FV routing).
+add_gtest_unit(test_engine_fv_polygon_network test_fv_polygon_network.cpp)
+target_compile_definitions(test_engine_fv_polygon_network PRIVATE
+    OPENSWMM_FV_TEST_OUT_DIR="${PROJECT_SOURCE_DIR}/tests/output")
+
 # The junction head root find, costed with the engine's own counters.
 add_gtest_unit(test_engine_fv_junction_root test_fv_junction_root.cpp)
 set_tests_properties(test_engine_fv_junction_root PROPERTIES ENVIRONMENT "OPENSWMM_PERF=1")
@@ -1418,6 +1832,14 @@ target_compile_definitions(test_engine_fv_integration PRIVATE
     OPENSWMM_FV_TEST_OUT_DIR="${PROJECT_SOURCE_DIR}/tests/output")
 # A filled FV pipe chain keeps the friction head drop across its junctions (#224).
 add_gtest_unit(test_engine_fv_rapid_fill_head_drop test_fv_rapid_fill_head_drop.cpp)
+
+# [OPTIONS] DW_BACKEND for FLOW_ROUTING DYNWAVE: tokens, default, options API, round trip,
+# OPENSWMM_DW_BACKEND override, the one fallback warning and byte-identical results.
+add_gtest_unit(test_dw_backend_option test_dw_backend_option.cpp)
+target_compile_definitions(test_dw_backend_option PRIVATE
+    OPENSWMM_DW_TEST_DATA_DIR="${PROJECT_SOURCE_DIR}/tests/regression/data"
+    OPENSWMM_DW_UNIT_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data"
+    OPENSWMM_DW_TEST_OUT_DIR="${PROJECT_SOURCE_DIR}/tests/output")
 
 # Thread-capability query + THREADS resolution rules
 # (THREAD_LIMITS_AND_OVERSUBSCRIPTION_PLAN_2026-09-03): explicit THREADS is
@@ -1584,6 +2006,14 @@ if(OPENSWMM_WITH_HDF5)
         WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/data
     )
     set_tests_properties(test_engine_hdf5_model PROPERTIES LABELS "unit")
+endif()
+
+# Whole-model round trip through the GeoPackage and HDF5 model containers, through the
+# public C API only (test_model_container_roundtrip.cpp describes the corpus).
+if(OPENSWMM_WITH_GEOPACKAGE AND OPENSWMM_WITH_HDF5)
+    add_gtest_unit(test_engine_model_container_roundtrip test_model_container_roundtrip.cpp)
+    # SQLite (through openswmm_geopackage) edits a saved .gpkg into the form an older writer left.
+    target_link_libraries(test_engine_model_container_roundtrip PRIVATE openswmm_geopackage)
 endif()
 
 # GeoPackage tests (only if the library is built)
@@ -1876,6 +2306,7 @@ if(OPENSWMM_WITH_HYDROCOUPLE)
             set_tests_properties(test_engine_component PROPERTIES FIXTURES_SETUP engine_component_surface)
             set(_surface_cases "${CMAKE_CURRENT_SOURCE_DIR}/data/component_engine")
             foreach(_case DrainingSurface SpillingNetwork PerStepExchange VariableRouting DrySurface
+                      SealedLidBlowsOutAlike SealedLidRecapsAlike
                           EarlyFinishFlushesPendingBatch CompetingWithdrawals
                       OutfallDischarge OutfallWithdrawal OutfallFlapGate OutfallOverlap
                       OutfallSpreadRelaxation OutfallMixedNodeExchange OutfallEarlyFinish
